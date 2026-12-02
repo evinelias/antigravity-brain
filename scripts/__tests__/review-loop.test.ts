@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { buildConsultBrainSystemPrompt, buildConsultBrainUserPrompt } from "../brain-mcp.ts";
-import { computeSettingsRestartRequired } from "../control-panel.ts";
+import { computeSettingsRestartRequired, selectReviewComboTargets } from "../control-panel.ts";
 import { renderControlPanelHtml } from "../control-panel-ui.ts";
 import {
   collectCommitReviewBundle,
@@ -41,6 +41,7 @@ describe("Phase 33: review settings & UI parity", () => {
     expect(DEFAULT_BRAIN_SETTINGS.review).toEqual({
       enabled: false,
       model: "brain-review",
+      reviewerModel: "auto",
       maxDiffChars: 24000,
       timeoutSec: 180,
     });
@@ -49,6 +50,7 @@ describe("Phase 33: review settings & UI parity", () => {
       review: {
         enabled: true,
         model: "   ",
+        reviewerModel: "   ",
         maxDiffChars: 10,
         timeoutSec: 99999,
       },
@@ -56,19 +58,25 @@ describe("Phase 33: review settings & UI parity", () => {
     expect(clamped.review).toEqual({
       enabled: true,
       model: "brain-review",
+      reviewerModel: "auto",
       maxDiffChars: 4000,
       timeoutSec: 600,
     });
 
     const repoDir = makeTempDir("review-settings");
-    const saved = saveBrainSettings({ review: { enabled: true, model: "chatgpt-review" } }, repoDir);
+    const saved = saveBrainSettings(
+      { review: { enabled: true, model: "chatgpt-review", reviewerModel: "codex/gpt-6-luna-high" } },
+      repoDir
+    );
     expect(saved.review.enabled).toBe(true);
     expect(saved.review.model).toBe("chatgpt-review");
+    expect(saved.review.reviewerModel).toBe("codex/gpt-6-luna-high");
     expect(computeSettingsRestartRequired()).toEqual([]);
 
     const html = renderControlPanelHtml();
     expect(html).toContain("setReviewEnabled");
     expect(html).toContain("setReviewModel");
+    expect(html).toContain("setReviewerModel");
     const scriptMatches = Array.from(html.matchAll(/<script>([\s\S]*?)<\/script>/gi));
     for (const m of scriptMatches) {
       expect(() => new Function(m[1])).not.toThrow();
@@ -156,5 +164,50 @@ describe("Phase 33: consult_brain prompt upgrade", () => {
       handout: "hand",
     });
     expect(withoutReview).not.toContain("REVIEW.md");
+  });
+});
+
+describe("Phase 34: selectReviewComboTargets ranked selection & [P1] empty-combo guard", () => {
+  test("prefers Tier 1 paid models when available and Tier 2 on current live catalog", () => {
+    expect(
+      selectReviewComboTargets(["codex/gpt-6-luna-high", "codex/gpt-6.2-sol-medium", "codex/codex-auto-review"])
+    ).toEqual(["codex/gpt-6.2-sol-medium", "codex/gpt-6-luna-high", "codex/codex-auto-review"]);
+
+    const liveCatalog = [
+      "codex/codex-auto-review",
+      "codex/gpt-5.6-terra",
+      "codex/gpt-5.6-luna",
+      "codex/gpt-6-luna",
+      "codex/gpt-6-luna-medium",
+      "codex/gpt-6-luna-high",
+      "codex/gpt-reserve-high",
+    ];
+    expect(selectReviewComboTargets(liveCatalog, "auto", 3)).toEqual([
+      "codex/gpt-6-luna-high",
+      "codex/gpt-5.6-terra",
+      "codex/gpt-6-luna-medium",
+    ]);
+  });
+
+  test("never returns empty when unrecognized codex/* models exist ([P1] fix) and returns [] for zero codex models", () => {
+    expect(selectReviewComboTargets(["codex/future-x", "codex/future-y"])).toEqual([
+      "codex/future-x",
+      "codex/future-y",
+    ]);
+    expect(selectReviewComboTargets(["gemini-4-neon-thinking"])).toEqual([]);
+  });
+
+  test("honors valid pinned preferredModel and falls back gracefully when absent", () => {
+    const liveCatalog = ["codex/codex-auto-review", "codex/gpt-5.6-terra", "codex/gpt-6-luna-high"];
+    expect(selectReviewComboTargets(liveCatalog, "codex/codex-auto-review", 3)).toEqual([
+      "codex/codex-auto-review",
+      "codex/gpt-6-luna-high",
+      "codex/gpt-5.6-terra",
+    ]);
+    expect(selectReviewComboTargets(liveCatalog, "codex/nonexistent", 3)).toEqual([
+      "codex/gpt-6-luna-high",
+      "codex/gpt-5.6-terra",
+      "codex/codex-auto-review",
+    ]);
   });
 });

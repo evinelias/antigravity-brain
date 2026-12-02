@@ -29,6 +29,7 @@ export interface BrainSettings {
   review: {
     enabled: boolean;
     model: string;
+    reviewerModel: string;
     maxDiffChars: number;
     timeoutSec: number;
   };
@@ -62,6 +63,7 @@ export const DEFAULT_BRAIN_SETTINGS: BrainSettings = {
   review: {
     enabled: false,
     model: "brain-review",
+    reviewerModel: "auto",
     maxDiffChars: 24000,
     timeoutSec: 180,
   },
@@ -194,6 +196,13 @@ export function normalizeBrainSettings(input: unknown): BrainSettings {
         (raw.review as Record<string, unknown> | undefined)?.model,
         DEFAULT_BRAIN_SETTINGS.review.model
       ),
+      reviewerModel: (() => {
+        const rawVal = (raw.review as Record<string, unknown> | undefined)?.reviewerModel;
+        if (typeof rawVal === "string" && rawVal.trim().length > 0) {
+          return rawVal.trim().slice(0, 120);
+        }
+        return DEFAULT_BRAIN_SETTINGS.review.reviewerModel;
+      })(),
       maxDiffChars: clampInt(
         (raw.review as Record<string, unknown> | undefined)?.maxDiffChars,
         4000,

@@ -417,6 +417,63 @@ async function upsertProviderAndConnection(
   return { providerId: node.id, modelRef: `${node.id}/${opts.defaultModel}` };
 }
 
+export const REVIEW_MODEL_PRIORITY = [
+  // Tier 1: Paid / Frontier PR Review
+  "codex/gpt-6.2-sol-medium",
+  "codex/gpt-6.2-sol-high",
+  "codex/gpt-6.2-sol",
+  "codex/gpt-6.2-astra-medium",
+  "codex/gpt-6.1-sol-medium",
+  "codex/gpt-6.1-terra",
+  // Tier 2: Best Live Catalog Quality & Quota Efficiency
+  "codex/gpt-6-luna-high",
+  "codex/gpt-5.6-terra",
+  "codex/gpt-6-luna-medium",
+  "codex/gpt-6-luna",
+  // Tier 3: Auto-Review & Reserve Fallbacks
+  "codex/codex-auto-review",
+  "codex/gpt-reserve-high",
+  "codex/gpt-reserve-medium",
+  "codex/gpt-5.6-luna",
+] as const;
+
+export function selectReviewComboTargets(
+  availableModels: string[],
+  preferredModel?: string,
+  maxTargets = 3
+): string[] {
+  const cap = Math.max(1, Math.floor(maxTargets));
+  const codexModels = Array.from(
+    new Set(availableModels.map((m) => m.trim()).filter((m) => m.startsWith("codex/")))
+  );
+  if (codexModels.length === 0) return [];
+
+  const availableSet = new Set(codexModels);
+  const ranked: string[] = [];
+  for (const candidate of REVIEW_MODEL_PRIORITY) {
+    if (availableSet.has(candidate) && !ranked.includes(candidate)) {
+      ranked.push(candidate);
+    }
+  }
+
+  const remaining = codexModels.filter((m) => !ranked.includes(m)).sort();
+  const preferredRemaining = remaining.filter((m) => !/(?:-low|-xhigh|-max|-image)$/i.test(m));
+  const otherRemaining = remaining.filter((m) => /(?:-low|-xhigh|-max|-image)$/i.test(m));
+  for (const m of [...preferredRemaining, ...otherRemaining]) {
+    if (!ranked.includes(m)) ranked.push(m);
+  }
+
+  const pin = preferredModel?.trim() || "auto";
+  if (pin !== "auto") {
+    if (availableSet.has(pin)) {
+      return [pin, ...ranked.filter((m) => m !== pin)].slice(0, cap);
+    }
+    console.warn(`[control-panel] Pinned reviewerModel '${pin}' not in live codex/* catalog; falling back to ranked defaults.`);
+  }
+
+  return ranked.slice(0, cap);
+}
+
 async function syncBrainCombo(): Promise<{ ok: boolean; models: string[]; message: string }> {
   const cookie = await loginOmniroute();
   if (!cookie) return { ok: false, models: [], message: "Could not authenticate to OmniRoute." };
@@ -534,8 +591,7 @@ async function syncBrainCombo(): Promise<{ ok: boolean; models: string[]; messag
         (c) => c.isActive !== false && typeof c.provider === "string" && /^(?:codex|chatgpt)/i.test(c.provider)
       );
       if (codexConn?.provider) {
-        const prefix = `${codexConn.provider}/`;
-        let reviewTargets: string[] = [`${prefix}codex-auto-review`, `${prefix}gpt-5.6-terra`];
+        let reviewTargets: string[] = [];
         try {
           let bridgeKey = "";
           if (existsSync(MCP_BRIDGE_PATH)) {
@@ -543,23 +599,12 @@ async function syncBrainCombo(): Promise<{ ok: boolean; models: string[]; messag
             bridgeKey = bridge.apiKey || "";
           }
           const omniModels = await fetchModels(`http://127.0.0.1:${OMNIROUTE_PORT}/v1/models`, bridgeKey || undefined);
-          const codexModels = omniModels.filter((m) => m.startsWith(prefix));
-          if (codexModels.length > 0) {
-            const p1 = pickBestModel(codexModels, [
-              `${prefix}codex-auto-review`,
-              `${prefix}gpt-5.6-terra`,
-              `${prefix}gpt-5.6-luna`,
-              `${prefix}gpt-6-luna`,
-            ]);
-            const p2 = pickBestModel(
-              codexModels.filter((m) => m !== p1),
-              [`${prefix}gpt-5.6-terra`, `${prefix}gpt-5.6-luna`, `${prefix}gpt-6-luna`, `${prefix}codex-auto-review`]
-            );
-            reviewTargets = [p1, p2].filter((x): x is string => Boolean(x));
-          }
-        } catch { /* use default codex models */ }
-        const revSave = await upsertCombo(settings.review.model || "brain-review", reviewTargets);
-        reviewSynced = revSave.ok;
+          reviewTargets = selectReviewComboTargets(omniModels, settings.review.reviewerModel, 3);
+        } catch { /* ignore */ }
+        if (reviewTargets.length > 0) {
+          const revSave = await upsertCombo(settings.review.model || "brain-review", reviewTargets);
+          reviewSynced = revSave.ok;
+        }
       }
     }
   } catch { /* optional review combo sync */ }
@@ -778,10 +823,21 @@ async function buildStatusPayload(): Promise<Record<string, unknown>> {
       if (!omniOnline) return "Telemetry unavailable";
       const cookie = await loginOmniroute();
       if (!cookie) return "Telemetry unavailable";
-      const [cRes, hRes, pRes] = await Promise.allSettled([
+      let bridgeKey = "";
+      try {
+        if (existsSync(MCP_BRIDGE_PATH)) {
+          const bridge = JSON.parse(readFileSync(MCP_BRIDGE_PATH, "utf8")) as { apiKey?: string };
+          bridgeKey = bridge.apiKey || "";
+        }
+      } catch { /* ignore */ }
+
+      const [cRes, hRes, pRes, mRes] = await Promise.allSettled([
         fetch(`http://127.0.0.1:${OMNIROUTE_PORT}/api/combos`, { headers: { cookie }, signal: AbortSignal.timeout(2500) }),
         fetch(`http://127.0.0.1:${OMNIROUTE_PORT}/api/usage/history`, { headers: { cookie }, signal: AbortSignal.timeout(2500) }),
         fetch(`http://127.0.0.1:${OMNIROUTE_PORT}/api/providers`, { headers: { cookie }, signal: AbortSignal.timeout(2500) }),
+        chatgptConnected || existsSync(MCP_BRIDGE_PATH)
+          ? fetchModels(`http://127.0.0.1:${OMNIROUTE_PORT}/v1/models`, bridgeKey || undefined)
+          : Promise.resolve([] as string[]),
       ]);
       const provMap = new Map<string, string>();
       let chatgptConnected = false;
@@ -808,6 +864,7 @@ async function buildStatusPayload(): Promise<Record<string, unknown>> {
       let thinkChain: string[] = [];
       let codeChain: string[] = [];
       let comboNames: string[] = [];
+      let reviewComboTargets: string[] = [];
       if (cRes.status === "fulfilled" && cRes.value.ok) {
         const cJson = (await cRes.value.json()) as { combos?: Array<{ name?: string; models?: Array<{ model?: string; providerId?: string }> }> };
         const combos = cJson.combos || [];
@@ -815,10 +872,16 @@ async function buildStatusPayload(): Promise<Record<string, unknown>> {
         const bc = combos.find((c) => c.name === "brain-combo");
         const bt = combos.find((c) => c.name === "brain-think");
         const bcode = combos.find((c) => c.name === "brain-code");
+        const brev = combos.find((c) => c.name === (settings.review.model || "brain-review"));
         if (bc?.models?.length) chain = mapComboModels(bc.models);
         if (bt?.models?.length) thinkChain = mapComboModels(bt.models);
         if (bcode?.models?.length) codeChain = mapComboModels(bcode.models);
+        if (brev?.models?.length) reviewComboTargets = brev.models.map((m) => m.model || "").filter(Boolean);
       }
+      const availableReviewModels =
+        mRes.status === "fulfilled"
+          ? Array.from(new Set(mRes.value.filter((m) => m.startsWith("codex/")))).sort()
+          : [];
       const hJson =
         hRes.status === "fulfilled" && hRes.value.ok
           ? ((await hRes.value.json()) as { totalRequests?: number; pending?: number; activeRequests?: number; last10Minutes?: number })
@@ -828,6 +891,8 @@ async function buildStatusPayload(): Promise<Record<string, unknown>> {
         brainThinkChain: thinkChain,
         brainCodeChain: codeChain,
         comboNames,
+        reviewComboTargets,
+        availableReviewModels,
         chatgptConnected,
         chatgptConnectionName,
         totalRequests: hJson.totalRequests ?? 0,
@@ -878,12 +943,54 @@ async function buildStatusPayload(): Promise<Record<string, unknown>> {
     rawOmni && typeof rawOmni === "object" && typeof (rawOmni as { chatgptConnectionName?: string }).chatgptConnectionName === "string"
       ? ((rawOmni as { chatgptConnectionName: string }).chatgptConnectionName)
       : "";
+  const availableReviewModels =
+    rawOmni && typeof rawOmni === "object" && Array.isArray((rawOmni as { availableReviewModels?: string[] }).availableReviewModels)
+      ? ((rawOmni as { availableReviewModels: string[] }).availableReviewModels)
+      : [];
+  const reviewComboTargets =
+    rawOmni && typeof rawOmni === "object" && Array.isArray((rawOmni as { reviewComboTargets?: string[] }).reviewComboTargets)
+      ? ((rawOmni as { reviewComboTargets: string[] }).reviewComboTargets)
+      : [];
+  const resolvedTargets =
+    reviewComboTargets.length > 0
+      ? reviewComboTargets
+      : selectReviewComboTargets(availableReviewModels, settings.review.reviewerModel, 3);
   const reviewComboReady = omniOnline && comboNames.includes(settings.review.model);
   const brainReview = !settings.review.enabled
-    ? { enabled: false, connected: chatgptConnected, connectionName: chatgptConnectionName, comboReady: reviewComboReady, model: settings.review.model, routingState: "DISABLED" as const }
+    ? {
+        enabled: false,
+        connected: chatgptConnected,
+        connectionName: chatgptConnectionName,
+        comboReady: reviewComboReady,
+        model: settings.review.model,
+        reviewerModel: settings.review.reviewerModel,
+        availableReviewModels,
+        resolvedTargets,
+        routingState: "DISABLED" as const,
+      }
     : reviewComboReady
-      ? { enabled: true, connected: chatgptConnected, connectionName: chatgptConnectionName, comboReady: true, model: settings.review.model, routingState: "READY" as const }
-      : { enabled: true, connected: chatgptConnected, connectionName: chatgptConnectionName, comboReady: false, model: settings.review.model, routingState: "UNAVAILABLE" as const };
+      ? {
+          enabled: true,
+          connected: chatgptConnected,
+          connectionName: chatgptConnectionName,
+          comboReady: true,
+          model: settings.review.model,
+          reviewerModel: settings.review.reviewerModel,
+          availableReviewModels,
+          resolvedTargets,
+          routingState: "READY" as const,
+        }
+      : {
+          enabled: true,
+          connected: chatgptConnected,
+          connectionName: chatgptConnectionName,
+          comboReady: false,
+          model: settings.review.model,
+          reviewerModel: settings.review.reviewerModel,
+          availableReviewModels,
+          resolvedTargets,
+          routingState: "UNAVAILABLE" as const,
+        };
 
   return {
     omniroute: { online: omniOnline, port: OMNIROUTE_PORT },

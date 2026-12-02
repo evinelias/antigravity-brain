@@ -568,8 +568,15 @@ export function renderControlPanelHtml(): string {
             <small>Run opt-in post-commit review via OmniRoute (e.g. ChatGPT Web) before consulting Neon.</small>
           </div>
           <div class="field">
-            <label for="setReviewModel">Review Model / Combo</label>
+            <label for="setReviewModel">Review Combo Name</label>
             <input id="setReviewModel" type="text" placeholder="brain-review" />
+          </div>
+          <div class="field">
+            <label for="setReviewerModel">Reviewer Target Model</label>
+            <select id="setReviewerModel">
+              <option value="auto">Auto (Recommended: GPT-6.2 Sol / GPT-6 Luna High)</option>
+            </select>
+            <small id="reviewChainHint">Active chain: --</small>
           </div>
           <div class="field">
             <label for="setAllowedWorkspaces">Allowed Workspaces (one path per line)</label>
@@ -725,6 +732,18 @@ export function renderControlPanelHtml(): string {
     var rev = s.review || {};
     if (el('setReviewEnabled')) el('setReviewEnabled').checked = Boolean(rev.enabled);
     if (el('setReviewModel')) el('setReviewModel').value = rev.model || 'brain-review';
+    if (el('setReviewerModel')) {
+      var sel = el('setReviewerModel');
+      var targetVal = rev.reviewerModel || 'auto';
+      var hasOpt = Array.prototype.some.call(sel.options, function (o) { return o.value === targetVal; });
+      if (!hasOpt && targetVal) {
+        var opt = document.createElement('option');
+        opt.value = targetVal;
+        opt.textContent = targetVal + ' (saved)';
+        sel.appendChild(opt);
+      }
+      sel.value = targetVal;
+    }
     var sec = s.security || {};
     if (el('setAllowedWorkspaces')) {
       el('setAllowedWorkspaces').value = Array.isArray(sec.allowedWorkspaces) ? sec.allowedWorkspaces.join('\\n') : '';
@@ -775,6 +794,7 @@ export function renderControlPanelHtml(): string {
         review: {
           enabled: Boolean(el('setReviewEnabled') && el('setReviewEnabled').checked),
           model: el('setReviewModel') ? el('setReviewModel').value.trim() : 'brain-review',
+          reviewerModel: el('setReviewerModel') ? el('setReviewerModel').value : 'auto',
         },
         security: {
           allowedWorkspaces: (el('setAllowedWorkspaces') ? el('setAllowedWorkspaces').value : '')
@@ -1017,6 +1037,31 @@ export function renderControlPanelHtml(): string {
     setPill('revPill', revReady ? 'ok' : (revConn ? 'warn' : 'muted'), revReady ? 'Ready' : (revConn ? 'Connected' : 'Optional'));
     if (el('revAuth')) el('revAuth').textContent = revConn ? 'Connected' : 'Not Connected';
     if (el('revModel')) el('revModel').textContent = (rev.model || 'brain-review') + (revEnabled ? '' : ' (off)');
+    if (el('setReviewerModel')) {
+      var rSel = el('setReviewerModel');
+      var curVal = rSel.value || rev.reviewerModel || 'auto';
+      var avail = Array.isArray(rev.availableReviewModels) ? rev.availableReviewModels : [];
+      var wanted = ['auto'].concat(avail);
+      if (curVal && wanted.indexOf(curVal) === -1) wanted.push(curVal);
+      var existingVals = Array.prototype.map.call(rSel.options, function (o) { return o.value; });
+      if (existingVals.join('|') !== wanted.join('|')) {
+        rSel.innerHTML = '';
+        for (var wi = 0; wi < wanted.length; wi++) {
+          var wv = wanted[wi];
+          var wo = document.createElement('option');
+          wo.value = wv;
+          wo.textContent = wv === 'auto' ? 'Auto (Recommended: GPT-6.2 Sol / GPT-6 Luna High)' : wv;
+          rSel.appendChild(wo);
+        }
+      }
+      rSel.value = curVal;
+    }
+    if (el('reviewChainHint')) {
+      var rTargets = Array.isArray(rev.resolvedTargets) ? rev.resolvedTargets : [];
+      el('reviewChainHint').textContent = rTargets.length > 0
+        ? ('Active chain: ' + rTargets.join(' -> '))
+        : 'No codex/* models connected yet.';
+    }
 
     setChip('chipOm', omUp, 'OmniRoute :20128 ' + (omUp ? 'OK' : 'DOWN'));
     setChip('chipGw', gwUp, 'Gemini Web :8083 ' + (gwUp ? 'OK' : 'DOWN'));
