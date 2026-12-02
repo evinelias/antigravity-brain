@@ -18,6 +18,11 @@ Every autonomous turn enforces strict separation of responsibilities across four
 4. **ChatGPT (`review_commit` → `brain-review` / Codex OAuth ranked chain)**:
    - Independent post-commit code reviewer auditing `HEAD` into `.orchestrator/REVIEW.md` **before** the next `consult_brain` call so Neon can triage any `P0`/`P1` findings or confirm unanimous phase sign-off.
 
+## Per-Phase Brain Code Retry Rule
+- **Always try Hydrogen first on every new phase**: Dispatch implementation via `consult_brain_apply` (`brain-code` / Hydrogen) first at the start of every new phase, scoped to 1–2 `targetFiles` per call.
+- **Scoped single-phase fallback only**: Fall back to native IDE edits only if `consult_brain_apply` fails (empty completion, timeout, truncation, or rejected hunks after retry) within **that current phase**.
+- **Reset fallback on the next phase**: Never carry IDE fallback mode across phases—always reset and resume dispatching to `consult_brain_apply` (`brain-code`) first when the next phase begins.
+
 ## Unanimous DONE Termination Rule
 - A phase or task is **NOT** complete after Hydrogen writes code or tests pass alone.
 - `brainSettings.review.enabled` is the single source of truth for review gating (default `false` for fresh installs without Codex OAuth; toggleable in Control Panel `#settings` or `.omniroute-data/brain-settings.json`):
