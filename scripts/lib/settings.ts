@@ -28,6 +28,8 @@ export interface BrainSettings {
   security: {
     allowedWorkspaces: string[];
     redactionPatterns: string[];
+    requireVerifyProfile: boolean;
+    verifyProfiles: Record<string, string>;
   };
   review: {
     enabled: boolean;
@@ -64,6 +66,8 @@ export const DEFAULT_BRAIN_SETTINGS: BrainSettings = {
   security: {
     allowedWorkspaces: [],
     redactionPatterns: [],
+    requireVerifyProfile: false,
+    verifyProfiles: {},
   },
   review: {
     enabled: false,
@@ -75,6 +79,10 @@ export const DEFAULT_BRAIN_SETTINGS: BrainSettings = {
 };
 
 const DEFAULT_REPO_ROOT = path.resolve(import.meta.dir, "..", "..");
+
+export const MAX_VERIFY_PROFILES = 32;
+export const MAX_VERIFY_PROFILE_CMD_LENGTH = 512;
+export const VERIFY_PROFILE_NAME_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 
 function clampInt(val: unknown, min: number, max: number, fallback: number): number {
   if (typeof val === "number" && Number.isFinite(val)) {
@@ -161,6 +169,45 @@ export function normalizeBrainSettings(input: unknown): BrainSettings {
       ).slice(0, MAX_CUSTOM_REDACTION_PATTERNS)
     : [...DEFAULT_BRAIN_SETTINGS.security.redactionPatterns];
 
+  const requireVerifyProfile =
+    typeof rawSecurity.requireVerifyProfile === "boolean"
+      ? rawSecurity.requireVerifyProfile
+      : DEFAULT_BRAIN_SETTINGS.security.requireVerifyProfile;
+
+  const verifyProfiles: Record<string, string> = {};
+  if (
+    rawSecurity.verifyProfiles &&
+    typeof rawSecurity.verifyProfiles === "object" &&
+    !Array.isArray(rawSecurity.verifyProfiles)
+  ) {
+    let profileCount = 0;
+    for (const [rawKey, rawVal] of Object.entries(
+      rawSecurity.verifyProfiles as Record<string, unknown>
+    )) {
+      if (profileCount >= MAX_VERIFY_PROFILES) break;
+      if (
+        rawKey === "__proto__" ||
+        rawKey === "constructor" ||
+        rawKey === "prototype" ||
+        !VERIFY_PROFILE_NAME_REGEX.test(rawKey)
+      ) {
+        continue;
+      }
+      if (typeof rawVal !== "string") continue;
+      const trimmedCmd = rawVal.trim();
+      if (
+        trimmedCmd.length === 0 ||
+        trimmedCmd.length > MAX_VERIFY_PROFILE_CMD_LENGTH ||
+        trimmedCmd.includes("\0") ||
+        /[\r\n]/.test(trimmedCmd)
+      ) {
+        continue;
+      }
+      verifyProfiles[rawKey] = trimmedCmd;
+      profileCount += 1;
+    }
+  }
+
   const normalizedWebModel = normalizeModelName(rawRouting.webModel, DEFAULT_BRAIN_SETTINGS.routing.webModel);
   const normalizedWebThinkModel = normalizeModelName(
     rawRouting.webThinkModel,
@@ -219,6 +266,8 @@ export function normalizeBrainSettings(input: unknown): BrainSettings {
     security: {
       allowedWorkspaces,
       redactionPatterns,
+      requireVerifyProfile,
+      verifyProfiles,
     },
     review: {
       enabled:

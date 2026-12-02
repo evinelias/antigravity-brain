@@ -75,6 +75,8 @@ export interface RunnerConfigSnapshot {
   codeModel: string;
   requestTimeoutSec: number;
   redactionPolicyHash: string;
+  requireVerifyProfile: boolean;
+  verifyProfilesHash: string;
 }
 
 export interface RunnerState {
@@ -312,12 +314,28 @@ export function computeRedactionPolicyHash(patterns?: readonly string[]): string
   return createHash("sha256").update(JSON.stringify(normalized)).digest("hex");
 }
 
+export function computeVerifyProfilesHash(profiles?: Readonly<Record<string, string>>): string {
+  const entries = Object.entries(profiles ?? {})
+    .filter(
+      ([k, v]) =>
+        typeof k === "string" &&
+        typeof v === "string" &&
+        k.trim().length > 0 &&
+        v.trim().length > 0
+    )
+    .map(([k, v]) => [k.trim(), v.trim()] as [string, string])
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return createHash("sha256").update(JSON.stringify(entries)).digest("hex");
+}
+
 function extractSettingsSnapshotFields(settings?: BrainSettings): {
   maxRepairDurationSec: number;
   reviewEnabled: boolean;
   reviewModel: string;
   requestTimeoutSec: number;
   redactionPatterns: string[];
+  requireVerifyProfile: boolean;
+  verifyProfiles: Record<string, string>;
 } {
   const s = settings as
     | (BrainSettings & {
@@ -325,7 +343,11 @@ function extractSettingsSnapshotFields(settings?: BrainSettings): {
         execution?: { maxRepairDurationSec?: number; requestTimeoutSec?: number };
         timeouts?: { requestTimeoutSec?: number };
         review?: { enabled?: boolean; reviewerModel?: string; model?: string };
-        security?: { redactionPatterns?: string[] };
+        security?: {
+          redactionPatterns?: string[];
+          requireVerifyProfile?: boolean;
+          verifyProfiles?: Record<string, string>;
+        };
       })
     | undefined;
   const rawMaxRepairDuration =
@@ -350,12 +372,24 @@ function extractSettingsSnapshotFields(settings?: BrainSettings): {
   const redactionPatterns = Array.isArray(s?.security?.redactionPatterns)
     ? s.security.redactionPatterns.filter((p): p is string => typeof p === "string")
     : [];
+  const requireVerifyProfile = Boolean(s?.security?.requireVerifyProfile ?? false);
+  const rawVerifyProfiles = s?.security?.verifyProfiles;
+  const verifyProfiles: Record<string, string> = {};
+  if (rawVerifyProfiles && typeof rawVerifyProfiles === "object" && !Array.isArray(rawVerifyProfiles)) {
+    for (const [k, v] of Object.entries(rawVerifyProfiles)) {
+      if (typeof v === "string") {
+        verifyProfiles[k] = v;
+      }
+    }
+  }
   return {
     maxRepairDurationSec,
     reviewEnabled,
     reviewModel,
     requestTimeoutSec,
     redactionPatterns,
+    requireVerifyProfile,
+    verifyProfiles,
   };
 }
 
@@ -388,6 +422,9 @@ export function buildRunnerConfigSnapshot(params: {
   requestTimeoutSec?: number;
   redactionPatterns?: readonly string[];
   redactionPolicyHash?: string;
+  requireVerifyProfile?: boolean;
+  verifyProfiles?: Readonly<Record<string, string>>;
+  verifyProfilesHash?: string;
   settings?: BrainSettings;
 }): RunnerConfigSnapshot {
   const defaults = extractSettingsSnapshotFields(params.settings);
@@ -408,6 +445,11 @@ export function buildRunnerConfigSnapshot(params: {
     typeof params.redactionPolicyHash === "string" && SHA256_HEX_RE.test(params.redactionPolicyHash.trim())
       ? params.redactionPolicyHash.trim().toLowerCase()
       : computeRedactionPolicyHash(params.redactionPatterns ?? defaults.redactionPatterns);
+  const requireVerifyProfile = params.requireVerifyProfile ?? defaults.requireVerifyProfile;
+  const verifyProfilesHash =
+    typeof params.verifyProfilesHash === "string" && SHA256_HEX_RE.test(params.verifyProfilesHash.trim())
+      ? params.verifyProfilesHash.trim().toLowerCase()
+      : computeVerifyProfilesHash(params.verifyProfiles ?? defaults.verifyProfiles);
 
   return {
     workspace: normalizedWorkspace,
@@ -424,6 +466,8 @@ export function buildRunnerConfigSnapshot(params: {
     codeModel: (params.codeModel ?? "brain-code").trim() || "brain-code",
     requestTimeoutSec,
     redactionPolicyHash,
+    requireVerifyProfile,
+    verifyProfilesHash,
   };
 }
 
@@ -436,12 +480,14 @@ export function computeRunnerConfigHash(snapshot: RunnerConfigSnapshot): string 
     maxTurns: snapshot.maxTurns,
     redactionPolicyHash: (snapshot.redactionPolicyHash ?? "").trim().toLowerCase(),
     requestTimeoutSec: snapshot.requestTimeoutSec,
+    requireVerifyProfile: Boolean(snapshot.requireVerifyProfile),
     reviewEnabled: Boolean(snapshot.reviewEnabled),
     reviewModel: (snapshot.reviewModel ?? "auto").trim() || "auto",
     targetFiles: normalizeSnapshotPaths(snapshot.targetFiles),
     taskHash: snapshot.taskHash,
     thinkModel: (snapshot.thinkModel ?? "brain-think").trim() || "brain-think",
     verifyCmd: snapshot.verifyCmd?.trim() ? snapshot.verifyCmd.trim() : null,
+    verifyProfilesHash: (snapshot.verifyProfilesHash ?? "").trim().toLowerCase(),
     workspace: snapshot.workspace,
   };
   return createHash("sha256").update(stableStringify(canonical)).digest("hex");
@@ -475,7 +521,10 @@ function isValidConfigSnapshotShape(value: unknown): value is RunnerConfigSnapsh
     typeof s.requestTimeoutSec === "number" &&
     Number.isFinite(s.requestTimeoutSec) &&
     typeof s.redactionPolicyHash === "string" &&
-    SHA256_HEX_RE.test(s.redactionPolicyHash)
+    SHA256_HEX_RE.test(s.redactionPolicyHash) &&
+    typeof s.requireVerifyProfile === "boolean" &&
+    typeof s.verifyProfilesHash === "string" &&
+    SHA256_HEX_RE.test(s.verifyProfilesHash)
   );
 }
 
@@ -552,6 +601,12 @@ export function validateResumeConfigBinding(
   }
   if (prev.redactionPolicyHash !== currentSnapshot.redactionPolicyHash) {
     mismatches.push("redactionPolicyHash");
+  }
+  if (prev.requireVerifyProfile !== currentSnapshot.requireVerifyProfile) {
+    mismatches.push("requireVerifyProfile");
+  }
+  if (prev.verifyProfilesHash !== currentSnapshot.verifyProfilesHash) {
+    mismatches.push("verifyProfilesHash");
   }
 
   const expectedHash = computeRunnerConfigHash(currentSnapshot);

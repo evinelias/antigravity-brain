@@ -416,6 +416,81 @@ export function parseVerifyCommandArgv(cmd: string): string[] {
   return args;
 }
 
+export function resolveVerifyCommand(
+  verifyCmd: string,
+  securitySettings: BrainSettings["security"]
+): { ok: true; command: string; profileName?: string } | { ok: false; error: string } {
+  const trimmed = typeof verifyCmd === "string" ? verifyCmd.trim() : "";
+  if (!trimmed) {
+    return { ok: false, error: "Empty verification command." };
+  }
+  if (trimmed.includes("\0") || /[\r\n]/.test(trimmed)) {
+    return { ok: false, error: "Null bytes and newlines are not permitted in verifyCmd." };
+  }
+
+  const profiles =
+    securitySettings?.verifyProfiles &&
+    typeof securitySettings.verifyProfiles === "object" &&
+    !Array.isArray(securitySettings.verifyProfiles)
+      ? securitySettings.verifyProfiles
+      : {};
+  const requireProfile = securitySettings?.requireVerifyProfile === true;
+
+  const lookupProfile = (name: string): string | undefined => {
+    if (!name || !Object.prototype.hasOwnProperty.call(profiles, name)) {
+      return undefined;
+    }
+    const raw = profiles[name];
+    if (typeof raw !== "string") return undefined;
+    const cmd = raw.trim();
+    if (!cmd || cmd.includes("\0") || /[\r\n]/.test(cmd)) {
+      return undefined;
+    }
+    return cmd;
+  };
+
+  if (trimmed.startsWith("profile:")) {
+    const profileName = trimmed.slice("profile:".length).trim();
+    if (!profileName) {
+      return {
+        ok: false,
+        error: "Verification profile name is empty (expected 'profile:<name>').",
+      };
+    }
+    const resolved = lookupProfile(profileName);
+    if (!resolved) {
+      const available = Object.keys(profiles);
+      const hint =
+        available.length > 0
+          ? ` Configured profiles: ${available.join(", ")}.`
+          : " No verifyProfiles are configured.";
+      return {
+        ok: false,
+        error: `Unknown verification profile '${profileName}'.${hint}`,
+      };
+    }
+    return { ok: true, command: resolved, profileName };
+  }
+
+  if (requireProfile) {
+    const resolved = lookupProfile(trimmed);
+    if (!resolved) {
+      const available = Object.keys(profiles);
+      const hint =
+        available.length > 0
+          ? ` Configured profiles: ${available.join(", ")} (use 'profile:<name>' or exact profile key).`
+          : " No verifyProfiles are configured.";
+      return {
+        ok: false,
+        error: `Verification profile is required (security.requireVerifyProfile=true), but '${trimmed}' does not match any configured profile.${hint}`,
+      };
+    }
+    return { ok: true, command: resolved, profileName: trimmed };
+  }
+
+  return { ok: true, command: trimmed };
+}
+
 export async function ensureOrchestratorWorkspace(workspaceRoot = process.cwd()): Promise<{
   workspaceRoot: string;
   orchestratorDir: string;
@@ -2268,6 +2343,14 @@ server.registerTool(
 
     const targetModel = model?.trim() || defaultModel;
     const brainSettings = loadBrainSettings(BRAIN_HOME);
+
+    if (verifyCmd && verifyCmd.trim().length > 0) {
+      const preflightVerify = resolveVerifyCommand(verifyCmd, brainSettings.security);
+      if (!preflightVerify.ok) {
+        return errorResult(`Invalid verifyCmd: ${preflightVerify.error}`);
+      }
+    }
+
     const preparedApply = buildBudgetedCoderPrompt({
       system: APPLY_SYSTEM_PROMPT,
       instruction: instruction.trim(),
@@ -2387,6 +2470,11 @@ server.registerTool(
     let verifyOutput = "";
     let repairTimeBudgetExhausted = false;
     if (verifyCmd && verifyCmd.trim().length > 0 && !dryRun && applied.length > 0) {
+      const verifyResolution = resolveVerifyCommand(verifyCmd, brainSettings.security);
+      if (!verifyResolution.ok) {
+        return errorResult(`Invalid verifyCmd: ${verifyResolution.error}`);
+      }
+      const effectiveVerifyCmd = verifyResolution.command;
       const configuredMaxRepairs = maxRepairAttempts ?? brainSettings.execution.maxRepairAttempts;
       const maxRepairs = configuredMaxRepairs === "unlimited" ? Number.POSITIVE_INFINITY : configuredMaxRepairs;
       const repairStartedAtMs = Date.now();
@@ -2403,7 +2491,7 @@ server.registerTool(
           }
           verifyTimeoutMs = Math.min(60_000, remVerifyMs);
         }
-        const res = await runVerifyCommandAsync(verifyCmd, targetRoot, {
+        const res = await runVerifyCommandAsync(effectiveVerifyCmd, targetRoot, {
           timeoutMs: verifyTimeoutMs,
           redactionPatterns: brainSettings.security.redactionPatterns,
         });
@@ -2419,7 +2507,7 @@ server.registerTool(
         if (res.error && attempt === 0) {
           // Invalid verifyCmd syntax or unspawnable executable
           try {
-            parseVerifyCommandArgv(verifyCmd);
+            parseVerifyCommandArgv(effectiveVerifyCmd);
           } catch {
             break;
           }
@@ -2446,7 +2534,7 @@ server.registerTool(
             }
             const preparedRepair = buildBudgetedCoderPrompt({
               system: APPLY_SYSTEM_PROMPT,
-              instruction: `The previous edit failed verification (${verifyCmd}). Fix the issue using ===PATCH:=== or ===FILE:=== blocks.`,
+              instruction: `The previous edit failed verification (${effectiveVerifyCmd}). Fix the issue using ===PATCH:=== or ===FILE:=== blocks.`,
               targetFiles,
               repairOutput: verifyOutput,
               contextFiles: repairContextEntries,

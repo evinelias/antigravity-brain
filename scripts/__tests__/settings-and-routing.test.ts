@@ -99,7 +99,12 @@ describe("web-only routing, restart detection, and circuit breaker", () => {
       },
     });
     expect(loaded.workflow).toEqual({ autoPushOnPhaseComplete: false, maxRepairDurationSec: 600 });
-    expect(loaded.security).toEqual({ allowedWorkspaces: ["C:/repo"], redactionPatterns: [] });
+    expect(loaded.security).toEqual({
+      allowedWorkspaces: ["C:/repo"],
+      redactionPatterns: [],
+      requireVerifyProfile: false,
+      verifyProfiles: {},
+    });
   });
 
   test("Phase 44: workflow.maxRepairDurationSec default, persistence, and clamping", () => {
@@ -165,5 +170,24 @@ describe("web-only routing, restart detection, and circuit breaker", () => {
 
     // Phase 54 P1: RFC 6750 Bearer characters (+, /, ~, =)
     expect(redactSensitiveOutput("Bearer abc/secret+XYZ~1==")).toBe("Bearer [REDACTED]");
+  });
+
+  test("Phase 57: security.requireVerifyProfile and security.verifyProfiles sanitization", () => {
+    const normalized = normalizeBrainSettings({
+      security: {
+        requireVerifyProfile: true,
+        verifyProfiles: {
+          "test-unit": "  bun test  ",
+          "invalid key!": "bun test",
+          nullByte: "bun\0test",
+          newlineCmd: "bun\ntest",
+          emptyCmd: "   ",
+        },
+      },
+    });
+    expect(normalized.security.requireVerifyProfile).toBe(true);
+    expect(normalized.security.verifyProfiles).toEqual({
+      "test-unit": "bun test",
+    });
   });
 });
