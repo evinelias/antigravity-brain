@@ -28,7 +28,7 @@ Follow this strict loop on every autonomous turn (runs until `ORCHESTRATOR_STATU
 
 2. **Execute & Verify**:
    - Use `consult_brain` with `model: "brain-think"` for planning, reviews, and architectural decisions.
-   - Use `consult_brain_apply` with `model: "brain-code"`, `verifyCmd`, and `maxRepairAttempts: 2` for code changes (prefer `===PATCH:===` for surgical edits to existing files and `===FILE:===` for new files or full rewrites).
+   - Use `consult_brain_apply` with `model: "brain-code"`, `verifyCmd`, and `maxRepairAttempts: 2` for code changes (prefer `===PATCH:===` for surgical edits to existing files and `===FILE:===` for new files or full rewrites; optionally pass `protocol: "auto" | "native"` for Brain 2.0 tool-calling mode).
    - After `consult_brain_apply` succeeds, inspect the returned compact manifest and run any remaining verification checks without reading or rewriting full file bodies.
 
 3. **Write Execution Report**:

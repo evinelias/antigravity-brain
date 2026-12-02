@@ -94,6 +94,8 @@ Open the collapsible **Customize & Settings** panel at `http://127.0.0.1:20129` 
   - `web-only`: Sign in to Gemini Web only and route both `brain-think` and `brain-code` through it.
   - `aistudio-only`: Sign in to AI Studio only and route both `brain-think` and `brain-code` through it.
 - **Model & Limit Controls**: Override `webModel` / `aistudioModel`, set `maxRepairAttempts` (`0+` or `unlimited`, guarded by a no-op circuit breaker) and `runnerMaxTurns` (`1+` or `unlimited`), tune `requestTimeoutSec` (`30–1800`), `aistudioFirstEventTimeoutSec` (`5–120`), `mcpProgressHeartbeatMs` (`1000–30000`), and toggle `workflow.autoPushOnPhaseComplete`.
+- **Workspace & Execution Security**: Configure `security.allowedWorkspaces` (or **Allowed Workspaces** in the Control Panel) to restrict MCP workspace access; `.orchestrator/` is protected from worker writes, `readHandoutFile()` enforces canonical workspace containment, `verifyCmd` runs shell-free (`shell: false`), and multi-file edits use transactional staging with collision-free backups and rollback.
+- **Brain 2.0 Opt-In Native Tool Calling**: Set `workflow.toolCallingMode` (`legacy` | `auto` | `native`, default `legacy`) and `workflow.maxToolSteps` (`1–25`), pass `protocol` to `consult_brain_apply` or `--protocol <legacy|auto|native>` to `scripts/brain-runner.ts`, and test provider compatibility via `bun run scripts/poc-tool-calling.ts --dry-run`.
 
 ## Security & Privacy
 

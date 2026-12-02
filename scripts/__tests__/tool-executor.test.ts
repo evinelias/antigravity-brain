@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
 import {
+  buildApplyStructuredContent,
   createSseDeltaParser,
   evaluateStopGuardrail,
   parseFileBlocks,
@@ -12,6 +13,12 @@ import {
   resolveSafeWorkspaceReadPath,
   stageAndCommitChanges,
 } from "../brain-mcp.ts";
+import {
+  parseApplyResult,
+  parseArgs as parseRunnerArgs,
+  runHeadlessLoop,
+  type McpClientLike,
+} from "../brain-runner.ts";
 import { computeSettingsRestartRequired } from "../control-panel.ts";
 import { renderControlPanelHtml } from "../control-panel-ui.ts";
 import { normalizeBrainSettings } from "../lib/settings.ts";
@@ -344,5 +351,105 @@ describe("Phase 28: runToolCallingLoop & SSE delta.tool_calls", () => {
     for (const m of scriptMatches) {
       expect(() => new Function(m[1])).not.toThrow();
     }
+  });
+});
+
+describe("Phase 29: Brain 2.0 runner integration & structuredContent parity", () => {
+  test("brain-runner parseArgs accepts --protocol legacy|auto|native and rejects invalid values", () => {
+    expect(parseRunnerArgs([]).protocol).toBeUndefined();
+    expect(parseRunnerArgs(["--protocol", "legacy"]).protocol).toBe("legacy");
+    expect(parseRunnerArgs(["--protocol", "auto"]).protocol).toBe("auto");
+    expect(parseRunnerArgs(["--protocol", "native"]).protocol).toBe("native");
+    expect(() => parseRunnerArgs(["--protocol", "bogus"])).toThrow(/Invalid --protocol/);
+  });
+
+  test("runHeadlessLoop forwards protocol, fails closed on Brain 2.0 stop reasons, and persists protocolUsed & toolSteps", async () => {
+    for (const reason of ["REJECTED_PATHS", "TOOL_STEP_LIMIT", "TOOL_ERROR_CIRCUIT_BREAKER"] as const) {
+      const ws = makeTempDir(`runner-b2-${reason}`);
+      fs.mkdirSync(path.join(ws, ".orchestrator"), { recursive: true });
+      fs.writeFileSync(path.join(ws, ".orchestrator", "MEMORY.md"), "# Memory\n", "utf8");
+      fs.writeFileSync(path.join(ws, ".orchestrator", "NEXT_TASK.md"), "# Task\n", "utf8");
+      fs.writeFileSync(path.join(ws, ".orchestrator", "HANDOUT.md"), "# Handout\n", "utf8");
+
+      let forwardedProtocol: unknown;
+      const states: Array<{ status?: string; stopReason?: string }> = [];
+      const mockClient: McpClientLike = {
+        async callTool({ name, arguments: args }) {
+          if (name === "consult_brain") {
+            return { content: [{ type: "text", text: "ORCHESTRATOR_STATUS: CONTINUE\nShouldStop: false" }] };
+          }
+          if (name === "consult_brain_apply") {
+            forwardedProtocol = args?.protocol;
+            return {
+              content: [{ type: "text", text: "Status: CONTINUE\nAppliedCount: 1\nVerifyStatus: PASS" }],
+              structuredContent: {
+                parsedStatus: "CONTINUE",
+                shouldStop: true,
+                stopReason: reason,
+                appliedCount: 1,
+                appliedFiles: ["src/a.ts"],
+                rejectedCount: reason === "REJECTED_PATHS" ? 1 : 0,
+                rejectedPaths: reason === "REJECTED_PATHS" ? [".env: blocked"] : [],
+                verifyStatus: "PASS",
+                verifyPassed: true,
+                repairAttempts: 0,
+                protocolUsed: "native",
+                toolSteps: 4,
+              },
+            };
+          }
+          throw new Error(`Unexpected tool: ${name}`);
+        },
+      };
+
+      const cfg = parseRunnerArgs(["--workspace", ws, "--protocol", "native", "--max-turns", "5"]);
+      const exitCode = await runHeadlessLoop(cfg, mockClient, new Map(), {
+        log: () => {},
+        persistState: (p) => states.push({ status: p.status, stopReason: p.stopReason }),
+      });
+      expect(forwardedProtocol).toBe("native");
+      expect(exitCode).toBe(1);
+      expect(states[states.length - 1]).toEqual({ status: "error", stopReason: reason });
+
+      const handout = fs.readFileSync(path.join(ws, ".orchestrator", "HANDOUT.md"), "utf8");
+      expect(handout).toContain("Protocol Used**: native");
+      expect(handout).toContain("Tool Steps**: 4");
+      expect(handout).toContain(`Stop Reason**: ${reason}`);
+    }
+  });
+
+  test("buildApplyStructuredContent provides parity between legacy and native paths", () => {
+    const legacy = buildApplyStructuredContent({
+      parsedStatus: "CONTINUE",
+      shouldStop: false,
+      stopReason: "continue",
+      appliedFiles: ["src/a.ts"],
+      rejectedPaths: [],
+      verifyStatus: "PASS",
+      repairAttempts: 1,
+      protocolUsed: "legacy",
+      toolSteps: 0,
+    });
+    const native = buildApplyStructuredContent({
+      parsedStatus: "DONE",
+      shouldStop: true,
+      stopReason: "status_done",
+      appliedFiles: ["src/a.ts"],
+      rejectedPaths: [],
+      verifyStatus: "PASS",
+      repairAttempts: 0,
+      protocolUsed: "native",
+      toolSteps: 3,
+    });
+
+    expect(Object.keys(legacy).sort()).toEqual(Object.keys(native).sort());
+    expect(legacy.protocolUsed).toBe("legacy");
+    expect(legacy.toolSteps).toBe(0);
+    expect(native.protocolUsed).toBe("native");
+    expect(native.toolSteps).toBe(3);
+
+    const parsed = parseApplyResult({ content: [], structuredContent: native });
+    expect(parsed.protocolUsed).toBe("native");
+    expect(parsed.toolSteps).toBe(3);
   });
 });

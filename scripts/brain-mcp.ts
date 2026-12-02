@@ -664,6 +664,48 @@ export function resolveSafeTargetPath(
   return absTarget;
 }
 
+export interface ApplyStructuredContent {
+  parsedStatus: string;
+  shouldStop: boolean;
+  stopReason: string;
+  appliedCount: number;
+  appliedFiles: string[];
+  rejectedCount: number;
+  rejectedPaths: string[];
+  verifyStatus: string;
+  verifyPassed: boolean;
+  repairAttempts: number;
+  protocolUsed: "legacy" | "auto" | "native" | "auto-fallback-legacy";
+  toolSteps: number;
+}
+
+export function buildApplyStructuredContent(opts: {
+  parsedStatus: string;
+  shouldStop: boolean;
+  stopReason: string;
+  appliedFiles: string[];
+  rejectedPaths: string[];
+  verifyStatus: string;
+  repairAttempts?: number;
+  protocolUsed: ApplyStructuredContent["protocolUsed"];
+  toolSteps?: number;
+}): ApplyStructuredContent {
+  return {
+    parsedStatus: opts.parsedStatus,
+    shouldStop: opts.shouldStop,
+    stopReason: opts.stopReason,
+    appliedCount: opts.appliedFiles.length,
+    appliedFiles: opts.appliedFiles,
+    rejectedCount: opts.rejectedPaths.length,
+    rejectedPaths: opts.rejectedPaths,
+    verifyStatus: opts.verifyStatus,
+    verifyPassed: opts.verifyStatus === "PASS",
+    repairAttempts: opts.repairAttempts ?? 0,
+    protocolUsed: opts.protocolUsed,
+    toolSteps: opts.toolSteps ?? 0,
+  };
+}
+
 export interface AppliedFileManifest {
   path: string;
   action: "created" | "updated" | "would_create" | "would_update";
@@ -1569,22 +1611,21 @@ server.registerTool(
           manifestLines.push(`- ${r.path}: ${r.reason}`);
         }
       }
+      const protocolUsed =
+        effectiveProtocol === "auto" && loopRes.toolSteps === 0 ? "auto-fallback-legacy" : effectiveProtocol;
       return {
         content: [{ type: "text" as const, text: manifestLines.join("\n") }],
-        structuredContent: {
+        structuredContent: buildApplyStructuredContent({
           parsedStatus: loopRes.parsedStatus,
           shouldStop: loopRes.shouldStop,
           stopReason: loopRes.stopReason,
-          appliedCount: loopRes.applied.length,
           appliedFiles: loopRes.applied.map((f) => f.path),
-          rejectedCount: loopRes.rejectedPaths.length,
           rejectedPaths: loopRes.rejectedPaths.map((r) => `${r.path}: ${r.reason}`),
           verifyStatus: loopRes.verifyStatus,
-          verifyPassed: loopRes.verifyStatus === "PASS",
           repairAttempts: 0,
-          protocolMode: effectiveProtocol,
+          protocolUsed,
           toolSteps: loopRes.toolSteps,
-        },
+        }),
       };
     }
 
@@ -1669,18 +1710,17 @@ server.registerTool(
             ].join("\n"),
           },
         ],
-        structuredContent: {
+        structuredContent: buildApplyStructuredContent({
           parsedStatus: "INVALID_OR_MISSING",
           shouldStop: true,
           stopReason: "invalid_or_missing_status",
-          appliedCount: 0,
           appliedFiles: [],
-          rejectedCount: 0,
           rejectedPaths: [],
           verifyStatus: "SKIPPED",
-          verifyPassed: false,
           repairAttempts: 0,
-        },
+          protocolUsed: "legacy",
+          toolSteps: 0,
+        }),
       };
     }
 
@@ -1831,18 +1871,17 @@ server.registerTool(
 
     return {
       content: [{ type: "text" as const, text: manifestLines.join("\n") }],
-      structuredContent: {
+      structuredContent: buildApplyStructuredContent({
         parsedStatus,
         shouldStop: guardrail.shouldStop,
         stopReason: guardrail.stopReason,
-        appliedCount: applied.length,
         appliedFiles: applied.map((f) => f.path),
-        rejectedCount: rejectedPaths.length,
         rejectedPaths: rejectedPaths.map((r) => `${r.path}: ${r.reason}`),
         verifyStatus,
-        verifyPassed: verifyStatus === "PASS",
         repairAttempts,
-      },
+        protocolUsed: "legacy",
+        toolSteps: 0,
+      }),
     };
   }
 );

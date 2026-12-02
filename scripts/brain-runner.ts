@@ -14,6 +14,7 @@ export interface RunnerConfig {
   maxRepair: LimitValue;
   thinkModel: string;
   codeModel: string;
+  protocol?: "legacy" | "auto" | "native";
   dryRun: boolean;
 }
 
@@ -91,10 +92,17 @@ export function parseArgs(argv: string[], settingsOverride?: BrainSettings): Run
       }
     } else if (arg === "--thinkModel" || arg === "--think-model") cfg.thinkModel = next();
     else if (arg === "--codeModel" || arg === "--code-model") cfg.codeModel = next();
+    else if (arg === "--protocol") {
+      const val = next().trim().toLowerCase();
+      if (val !== "legacy" && val !== "auto" && val !== "native") {
+        throw new Error(`Invalid --protocol value '${val}': expected legacy, auto, or native`);
+      }
+      cfg.protocol = val;
+    }
     else if (arg === "--dryRun" || arg === "--dry-run") cfg.dryRun = true;
     else if (arg === "--help" || arg === "-h") {
       console.log(
-        `Usage: bun run scripts/brain-runner.ts [--workspace <dir>] [--goal <text>] [--verify <cmd>] [--maxTurns <n|unlimited> (default: ${DEFAULT_MAX_TURNS})] [--maxRepair <n|unlimited>] [--thinkModel <id>] [--codeModel <id>] [--dryRun]`
+        `Usage: bun run scripts/brain-runner.ts [--workspace <dir>] [--goal <text>] [--verify <cmd>] [--maxTurns <n|unlimited> (default: ${DEFAULT_MAX_TURNS})] [--maxRepair <n|unlimited>] [--thinkModel <id>] [--codeModel <id>] [--protocol <legacy|auto|native>] [--dryRun]`
       );
       process.exit(0);
     }
@@ -119,6 +127,8 @@ export interface ParsedApplyResult {
   appliedFiles: string[];
   rejectedCount: number;
   rejectedPaths: string[];
+  protocolUsed?: string;
+  toolSteps: number;
   needHuman: boolean;
   shouldStop: boolean;
   stopReason?: string;
@@ -181,10 +191,25 @@ export function parseApplyResult(
     typeof structured?.stopReason === "string" && structured.stopReason.trim().length > 0
       ? structured.stopReason.trim()
       : undefined;
+  const protocolUsed =
+    typeof structured?.protocolUsed === "string" && structured.protocolUsed.trim().length > 0
+      ? structured.protocolUsed.trim()
+      : typeof structured?.protocolMode === "string" && structured.protocolMode.trim().length > 0
+        ? structured.protocolMode.trim()
+        : undefined;
+  const toolSteps = typeof structured?.toolSteps === "number" ? structured.toolSteps : 0;
+
+  const isBrain2StopReason =
+    structuredStopReason === "REJECTED_PATHS" ||
+    structuredStopReason === "TOOL_STEP_LIMIT" ||
+    structuredStopReason === "TOOL_ERROR_CIRCUIT_BREAKER" ||
+    structuredStopReason === "max_tool_steps_reached" ||
+    structuredStopReason === "repeated_tool_error_circuit_breaker";
 
   let haltReason: string | undefined;
   if (isError) haltReason = "APPLY_TOOL_ERROR";
   else if (rejectedCount > 0) haltReason = "REJECTED_PATHS";
+  else if (isBrain2StopReason) haltReason = structuredStopReason;
   else if (verifyStatus === "FAIL") haltReason = "VERIFY_FAILED";
   else if (unverifiedWithVerifyCmd) haltReason = `VERIFY_${verifyStatus}_WITH_VERIFY_CMD`;
   else if (needHuman) haltReason = "NEED_HUMAN";
@@ -205,6 +230,8 @@ export function parseApplyResult(
     appliedFiles,
     rejectedCount,
     rejectedPaths,
+    protocolUsed,
+    toolSteps,
     needHuman,
     shouldStop,
     stopReason: haltReason ?? structuredStopReason,
@@ -236,6 +263,10 @@ export function formatRunnerHandout(opts: {
     "",
     `- **Timestamp (UTC)**: ${ts}`,
     `- **Apply Status**: ${r.parsedStatus}`,
+    ...(r.stopReason ? [`- **Stop Reason**: ${r.stopReason}`] : []),
+    ...(r.protocolUsed || r.toolSteps > 0
+      ? [`- **Protocol Used**: ${r.protocolUsed ?? "native"}`, `- **Tool Steps**: ${r.toolSteps}`]
+      : []),
     `- **Tool Error**: ${r.isError ? "yes" : "no"}`,
     `- **Applied Count**: ${r.appliedCount ?? r.appliedFiles.length}`,
     `- **Rejected Count**: ${r.rejectedCount}`,
@@ -454,6 +485,7 @@ export async function runHeadlessLoop(
       contextFiles,
       verifyCmd: cfg.verifyCmd,
       maxRepairAttempts: cfg.maxRepair,
+      ...(cfg.protocol ? { protocol: cfg.protocol } : {}),
     });
 
     const applyRes = await client.callTool(
