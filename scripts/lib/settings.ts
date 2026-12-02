@@ -26,6 +26,12 @@ export interface BrainSettings {
   security: {
     allowedWorkspaces: string[];
   };
+  review: {
+    enabled: boolean;
+    model: string;
+    maxDiffChars: number;
+    timeoutSec: number;
+  };
 }
 
 export type DeepPartial<T> = {
@@ -52,6 +58,12 @@ export const DEFAULT_BRAIN_SETTINGS: BrainSettings = {
   },
   security: {
     allowedWorkspaces: [],
+  },
+  review: {
+    enabled: false,
+    model: "brain-review",
+    maxDiffChars: 24000,
+    timeoutSec: 180,
   },
 };
 
@@ -173,6 +185,28 @@ export function normalizeBrainSettings(input: unknown): BrainSettings {
     security: {
       allowedWorkspaces,
     },
+    review: {
+      enabled:
+        typeof (raw.review as Record<string, unknown> | undefined)?.enabled === "boolean"
+          ? ((raw.review as Record<string, unknown>).enabled as boolean)
+          : DEFAULT_BRAIN_SETTINGS.review.enabled,
+      model: normalizeModelName(
+        (raw.review as Record<string, unknown> | undefined)?.model,
+        DEFAULT_BRAIN_SETTINGS.review.model
+      ),
+      maxDiffChars: clampInt(
+        (raw.review as Record<string, unknown> | undefined)?.maxDiffChars,
+        4000,
+        120000,
+        DEFAULT_BRAIN_SETTINGS.review.maxDiffChars
+      ),
+      timeoutSec: clampInt(
+        (raw.review as Record<string, unknown> | undefined)?.timeoutSec,
+        30,
+        600,
+        DEFAULT_BRAIN_SETTINGS.review.timeoutSec
+      ),
+    },
   };
 }
 
@@ -204,6 +238,7 @@ export function saveBrainSettings(
     execution: { ...current.execution, ...(patch.execution ?? {}) },
     workflow: { ...current.workflow, ...(patch.workflow ?? {}) },
     security: { ...current.security, ...(patch.security ?? {}) },
+    review: { ...current.review, ...(patch.review ?? {}) },
   };
   const normalized = normalizeBrainSettings(mergedInput);
 

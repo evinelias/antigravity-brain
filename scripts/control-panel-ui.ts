@@ -525,6 +525,17 @@ export function renderControlPanelHtml(): string {
             <small>Automatically push clean verified phase commits on or before consulting.</small>
           </div>
           <div class="field">
+            <label for="setReviewEnabled" class="check-row">
+              <input id="setReviewEnabled" type="checkbox" />
+              <span>Independent Code Reviewer (brain-review)</span>
+            </label>
+            <small>Run opt-in post-commit review via OmniRoute (e.g. ChatGPT Web) before consulting Neon.</small>
+          </div>
+          <div class="field">
+            <label for="setReviewModel">Review Model / Combo</label>
+            <input id="setReviewModel" type="text" placeholder="brain-review" />
+          </div>
+          <div class="field">
             <label for="setAllowedWorkspaces">Allowed Workspaces (one path per line)</label>
             <textarea id="setAllowedWorkspaces" rows="3" placeholder="Leave empty to restrict MCP to current repo root only"></textarea>
             <small>Additional workspace roots permitted for MCP tools. Empty = current repo root only.</small>
@@ -675,6 +686,9 @@ export function renderControlPanelHtml(): string {
     if (el('setRequestTimeout')) el('setRequestTimeout').value = String(ex.requestTimeoutSec !== undefined ? ex.requestTimeoutSec : 300);
     if (el('setHeartbeatMs')) el('setHeartbeatMs').value = String(ex.mcpProgressHeartbeatMs !== undefined ? ex.mcpProgressHeartbeatMs : 5000);
     if (el('setAutoPush')) el('setAutoPush').checked = wf.autoPushOnPhaseComplete !== false;
+    var rev = s.review || {};
+    if (el('setReviewEnabled')) el('setReviewEnabled').checked = Boolean(rev.enabled);
+    if (el('setReviewModel')) el('setReviewModel').value = rev.model || 'brain-review';
     var sec = s.security || {};
     if (el('setAllowedWorkspaces')) {
       el('setAllowedWorkspaces').value = Array.isArray(sec.allowedWorkspaces) ? sec.allowedWorkspaces.join('\\n') : '';
@@ -721,6 +735,10 @@ export function renderControlPanelHtml(): string {
         },
         workflow: {
           autoPushOnPhaseComplete: Boolean(el('setAutoPush').checked),
+        },
+        review: {
+          enabled: Boolean(el('setReviewEnabled') && el('setReviewEnabled').checked),
+          model: el('setReviewModel') ? el('setReviewModel').value.trim() : 'brain-review',
         },
         security: {
           allowedWorkspaces: (el('setAllowedWorkspaces') ? el('setAllowedWorkspaces').value : '')

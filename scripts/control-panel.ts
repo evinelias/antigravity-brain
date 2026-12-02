@@ -757,9 +757,11 @@ async function buildStatusPayload(): Promise<Record<string, unknown>> {
       let chain: string[] = [...lastComboModels];
       let thinkChain: string[] = [];
       let codeChain: string[] = [];
+      let comboNames: string[] = [];
       if (cRes.status === "fulfilled" && cRes.value.ok) {
         const cJson = (await cRes.value.json()) as { combos?: Array<{ name?: string; models?: Array<{ model?: string; providerId?: string }> }> };
         const combos = cJson.combos || [];
+        comboNames = combos.map((c) => c.name || "").filter(Boolean);
         const bc = combos.find((c) => c.name === "brain-combo");
         const bt = combos.find((c) => c.name === "brain-think");
         const bcode = combos.find((c) => c.name === "brain-code");
@@ -775,6 +777,7 @@ async function buildStatusPayload(): Promise<Record<string, unknown>> {
         brainComboChain: chain,
         brainThinkChain: thinkChain,
         brainCodeChain: codeChain,
+        comboNames,
         totalRequests: hJson.totalRequests ?? 0,
         activeRequests: hJson.activeRequests ?? 0,
         pending: hJson.pending ?? 0,
@@ -812,6 +815,16 @@ async function buildStatusPayload(): Promise<Record<string, unknown>> {
   const omniTelemetry =
     rawOmni && typeof rawOmni === "object" ? { ...(rawOmni as Record<string, unknown>), routingState } : rawOmni;
 
+  const comboNames =
+    rawOmni && typeof rawOmni === "object" && Array.isArray((rawOmni as { comboNames?: string[] }).comboNames)
+      ? ((rawOmni as { comboNames: string[] }).comboNames)
+      : [];
+  const brainReview = !settings.review.enabled
+    ? { enabled: false, model: settings.review.model, routingState: "DISABLED" as const }
+    : omniOnline && comboNames.includes(settings.review.model)
+      ? { enabled: true, model: settings.review.model, routingState: "READY" as const }
+      : { enabled: true, model: settings.review.model, routingState: "UNAVAILABLE" as const };
+
   return {
     omniroute: { online: omniOnline, port: OMNIROUTE_PORT },
     geminiWeb: {
@@ -823,6 +836,7 @@ async function buildStatusPayload(): Promise<Record<string, unknown>> {
     },
     settings,
     enabledProviders,
+    brainReview,
     mcpBridgeReady: existsSync(MCP_BRIDGE_PATH),
     brainComboModels: lastComboModels,
     lastSyncMessage,

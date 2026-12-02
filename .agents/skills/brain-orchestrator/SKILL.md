@@ -38,8 +38,9 @@ Follow this strict loop on every autonomous turn (runs until `ORCHESTRATOR_STATU
    - After a phase passes all verification checks (`bun run test`, build/typecheck, and git hygiene audit) and is committed on a clean branch with a configured `origin` remote, automatically run `git push origin <current-branch>` on or before consulting the brain—without asking the user for confirmation on each phase—unless `workflow.autoPushOnPhaseComplete` is set to `false` in `.omniroute-data/brain-settings.json`.
    - **Mandatory safety guards**: never force-push, never push if tests/build fail, and never push if untracked or staged secrets, `.env*`, or `.*-data/` files are detected.
 
-5. **Consult Brain for Next Task**:
-   - Call `consult_brain` (`model: "brain-think"`, passing `turn`, `workspaceRoot`, and a strictly neutral `note`) to send `MEMORY.md` + `HANDOUT.md` to OmniRoute and write the next master prompt into `.orchestrator/NEXT_TASK.md`.
+5. **Optional Independent Commit Review (`review_commit`) & Consult Brain**:
+   - If `review.enabled` is turned on in the Control Panel (e.g., `brain-review` mapped to ChatGPT Web in OmniRoute), call `review_commit` (`workspaceRoot`, `commitRef: "HEAD"`) after committing & pushing. It fails soft (`SKIPPED` / `UNAVAILABLE`) so the loop never stalls.
+   - Call `consult_brain` (`model: "brain-think"`, passing `turn`, `workspaceRoot`, and a strictly neutral `note`) to send `MEMORY.md` + `HANDOUT.md` + `.orchestrator/REVIEW.md` (when present) to OmniRoute and write the next master prompt into `.orchestrator/NEXT_TASK.md`.
 
 6. **Check Stop Conditions**:
    - **Halt immediately** if the final non-empty status line is `ORCHESTRATOR_STATUS: DONE` or `ORCHESTRATOR_STATUS: NEED_HUMAN`.

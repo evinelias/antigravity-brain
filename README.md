@@ -51,8 +51,9 @@ The headless runner maintains file-backed memory in `.orchestrator/` (`MEMORY.md
 | Tool | Purpose |
 | :--- | :--- |
 | `check_brain_status` | Verifies OmniRoute reachability, `mcp-bridge.json` auth, and routing combo readiness. |
-| `consult_brain` | Sends `.orchestrator/MEMORY.md` + `HANDOUT.md` to OmniRoute, writes `.orchestrator/NEXT_TASK.md`, and returns stop-guardrail metadata (`ShouldStop`, `StopReason`, `Turn`). |
+| `consult_brain` | Sends `.orchestrator/MEMORY.md`, `HANDOUT.md`, and optional `REVIEW.md` to OmniRoute, writes `.orchestrator/NEXT_TASK.md`, and returns stop-guardrail metadata (`ShouldStop`, `StopReason`, `Turn`). |
 | `consult_brain_apply` | Streams code generation with 5s MCP progress heartbeats, applies full-file writes and surgical `===PATCH:===` diffs directly to disk (with path-traversal protection and `.orchestrator/history/backups/`), and runs `verifyCmd` with `maxRepairAttempts` auto-repair before returning a compact manifest. |
+| `review_commit` | Opt-in, fail-soft independent code reviewer (`brain-review`, e.g. ChatGPT Web in OmniRoute) that inspects deterministic local `git show` diffs and writes `.orchestrator/REVIEW.md` for `consult_brain` triage. |
 
 ## Prerequisites
 
