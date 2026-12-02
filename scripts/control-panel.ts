@@ -534,20 +534,31 @@ async function syncBrainCombo(): Promise<{ ok: boolean; models: string[]; messag
         (c) => c.isActive !== false && typeof c.provider === "string" && /^(?:codex|chatgpt)/i.test(c.provider)
       );
       if (codexConn?.provider) {
-        let reviewTarget = `${codexConn.provider}/gpt-5.3-codex`;
+        const prefix = `${codexConn.provider}/`;
+        let reviewTargets: string[] = [`${prefix}codex-auto-review`, `${prefix}gpt-5.6-terra`];
         try {
-          const mRes = await fetch(
-            `http://127.0.0.1:${OMNIROUTE_PORT}/api/providers/${encodeURIComponent(codexConn.provider)}/models`,
-            { headers: { cookie }, signal: AbortSignal.timeout(3000) }
-          );
-          if (mRes.ok) {
-            const mJson = (await mRes.json()) as { models?: Array<{ id?: string }> };
-            const ids = (mJson.models || []).map((m) => m.id || "").filter(Boolean);
-            const picked = pickBestModel(ids, ["gpt-5.6-sol", "gpt-6-astra", "gpt-5.4", "gpt-5.3-codex", "gpt-5.1-codex"]);
-            if (picked) reviewTarget = `${codexConn.provider}/${picked}`;
+          let bridgeKey = "";
+          if (existsSync(MCP_BRIDGE_PATH)) {
+            const bridge = JSON.parse(readFileSync(MCP_BRIDGE_PATH, "utf8")) as { apiKey?: string };
+            bridgeKey = bridge.apiKey || "";
           }
-        } catch { /* use default codex model */ }
-        const revSave = await upsertCombo(settings.review.model || "brain-review", [reviewTarget]);
+          const omniModels = await fetchModels(`http://127.0.0.1:${OMNIROUTE_PORT}/v1/models`, bridgeKey || undefined);
+          const codexModels = omniModels.filter((m) => m.startsWith(prefix));
+          if (codexModels.length > 0) {
+            const p1 = pickBestModel(codexModels, [
+              `${prefix}codex-auto-review`,
+              `${prefix}gpt-5.6-terra`,
+              `${prefix}gpt-5.6-luna`,
+              `${prefix}gpt-6-luna`,
+            ]);
+            const p2 = pickBestModel(
+              codexModels.filter((m) => m !== p1),
+              [`${prefix}gpt-5.6-terra`, `${prefix}gpt-5.6-luna`, `${prefix}gpt-6-luna`, `${prefix}codex-auto-review`]
+            );
+            reviewTargets = [p1, p2].filter((x): x is string => Boolean(x));
+          }
+        } catch { /* use default codex models */ }
+        const revSave = await upsertCombo(settings.review.model || "brain-review", reviewTargets);
         reviewSynced = revSave.ok;
       }
     }
