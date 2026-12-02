@@ -966,23 +966,102 @@ if (import.meta.main) {
       return Response.json({ value: getGeminiWebConfig().admin_token || "" });
     }
 
+let chatgptCallbackServer: ReturnType<typeof Bun.serve> | null = null;
+
+function startChatgptCallbackServer(opts: {
+  redirectUri: string;
+  codeVerifier: string;
+  expectedState?: string;
+}) {
+  if (chatgptCallbackServer) {
+    try { chatgptCallbackServer.stop(true); } catch { /* ignore */ }
+    chatgptCallbackServer = null;
+  }
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 1455,
+    async fetch(req) {
+      const cbUrl = new URL(req.url);
+      if (cbUrl.pathname !== "/auth/callback") {
+        return new Response("Not Found", { status: 404 });
+      }
+      const errParam = cbUrl.searchParams.get("error") || cbUrl.searchParams.get("error_description");
+      const code = cbUrl.searchParams.get("code") || "";
+      const state = cbUrl.searchParams.get("state") || opts.expectedState || "";
+      if (errParam || !code) {
+        setTimeout(() => { try { server.stop(true); } catch {} }, 500);
+        return new Response(
+          `<html><body style="font-family:sans-serif;background:#0d1117;color:#f85149;padding:32px"><h2>ChatGPT OAuth Failed</h2><p>${errParam || "Missing authorization code."}</p></body></html>`,
+          { status: 400, headers: { "Content-Type": "text/html; charset=utf-8" } }
+        );
+      }
+      try {
+        const cookie = await loginOmniroute();
+        if (!cookie) throw new Error("OmniRoute auth failed");
+        const exRes = await fetch(`http://127.0.0.1:${OMNIROUTE_PORT}/api/oauth/codex/exchange`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", cookie },
+          body: JSON.stringify({
+            code,
+            redirectUri: opts.redirectUri,
+            codeVerifier: opts.codeVerifier,
+            ...(state ? { state } : {}),
+          }),
+          signal: AbortSignal.timeout(10000),
+        });
+        const exText = await exRes.text();
+        if (!exRes.ok) {
+          throw new Error(`HTTP ${exRes.status}: ${exText.slice(0, 200)}`);
+        }
+        await syncBrainCombo();
+        statusCache = null;
+        setTimeout(() => { try { server.stop(true); } catch {} }, 500);
+        return new Response(
+          `<html><body style="font-family:sans-serif;background:#0d1117;color:#3fb950;padding:32px"><h2>ChatGPT Connected!</h2><p>OAuth token saved to OmniRoute and <code>brain-review</code> synced. You can close this tab and return to <a href="http://127.0.0.1:${CONTROL_PORT}" style="color:#58a6ff">Control Panel</a>.</p></body></html>`,
+          { headers: { "Content-Type": "text/html; charset=utf-8" } }
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setTimeout(() => { try { server.stop(true); } catch {} }, 500);
+        return new Response(
+          `<html><body style="font-family:sans-serif;background:#0d1117;color:#f85149;padding:32px"><h2>ChatGPT OAuth Exchange Failed</h2><pre>${msg}</pre></body></html>`,
+          { status: 500, headers: { "Content-Type": "text/html; charset=utf-8" } }
+        );
+      }
+    },
+  });
+  chatgptCallbackServer = server;
+  setTimeout(() => {
+    if (chatgptCallbackServer === server) {
+      try { server.stop(true); } catch {}
+      chatgptCallbackServer = null;
+    }
+  }, 5 * 60_000);
+}
+
     if (req.method === "POST" && url.pathname === "/api/login/chatgpt/open") {
       try {
         const cookie = await loginOmniroute();
         if (!cookie) {
           return Response.json({ ok: false, error: "OmniRoute is offline or authentication failed." }, { status: 503 });
         }
+        const redirectUri = "http://localhost:1455/auth/callback";
         const authRes = await fetch(
-          `http://127.0.0.1:${OMNIROUTE_PORT}/api/oauth/codex/authorize?redirect_uri=${encodeURIComponent("http://localhost:1455/auth/callback")}`,
+          `http://127.0.0.1:${OMNIROUTE_PORT}/api/oauth/codex/authorize?redirect_uri=${encodeURIComponent(redirectUri)}`,
           { headers: { cookie }, signal: AbortSignal.timeout(5000) }
         );
         if (!authRes.ok) {
           return Response.json({ ok: false, error: `OmniRoute OAuth authorize failed (HTTP ${authRes.status})` }, { status: 502 });
         }
-        const authData = (await authRes.json()) as { authUrl?: string };
-        if (!authData.authUrl) {
-          return Response.json({ ok: false, error: "OmniRoute did not return an authUrl." }, { status: 502 });
+        const authData = (await authRes.json()) as { authUrl?: string; codeVerifier?: string; state?: string };
+        if (!authData.authUrl || !authData.codeVerifier) {
+          return Response.json({ ok: false, error: "OmniRoute did not return authUrl/codeVerifier." }, { status: 502 });
         }
+        startChatgptCallbackServer({
+          redirectUri,
+          codeVerifier: authData.codeVerifier,
+          expectedState: authData.state,
+        });
         const browser = findWindowsBrowser();
         if (browser) {
           const profileDir = path.join(TMP_RUNTIME, "chatgpt-login-profile");
