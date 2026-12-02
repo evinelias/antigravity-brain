@@ -283,6 +283,7 @@ export function collectCommitReviewBatches(
 
   const rawBatches: Array<{ files: string[]; diff: string }> = [];
   const oversizedFiles: string[] = [];
+  let lockfileTruncated = false;
   let currentFiles: string[] = [];
   let currentDiff = "";
 
@@ -316,6 +317,7 @@ export function collectCommitReviewBatches(
       const cap = Math.min(maxDiffChars, Math.max(200, Math.floor(maxDiffChars * 0.4) + header.length + statLine.length + 80));
       const effectiveLimit = Math.min(maxDiffChars, cap);
       if (fullSummary.length > effectiveLimit) {
+        lockfileTruncated = true;
         const marker = `\n[LOCKFILE PREVIEW TRUNCATED: omitted ${fullSummary.length - effectiveLimit} chars]`;
         const keep = Math.max(0, effectiveLimit - marker.length);
         fileDiff =
@@ -374,7 +376,7 @@ export function collectCommitReviewBatches(
     files,
     batches,
     oversizedFiles,
-    truncated: oversizedFiles.length > 0,
+    truncated: oversizedFiles.length > 0 || lockfileTruncated,
   };
 }
 

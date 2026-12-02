@@ -775,11 +775,11 @@ describe("Phase 43: review.reviewerModel resolution & headless ensureHeadReviewB
     fs.writeFileSync(path.join(repoDir, "index.ts"), "export const v = 1;\n", "utf8");
     fs.writeFileSync(
       path.join(repoDir, "bun.lock"),
-      Array.from({ length: 120 }, (_, i) => `pkg-${i}: "1.0.${i}"`).join("\n") + "\n",
+      Array.from({ length: 10 }, (_, i) => `pkg-${i}: "1.0.${i}"`).join("\n") + "\n",
       "utf8"
     );
     expect(run(["add", "index.ts", "bun.lock"]).status).toBe(0);
-    expect(run(["commit", "-m", "chore: update deps and index"]).status).toBe(0);
+    expect(run(["commit", "-m", "chore: update small deps and index"]).status).toBe(0);
 
     const batches = collectCommitReviewBatches(repoDir, "HEAD", { maxDiffChars: 6000 });
     expect(batches.totalFileCount).toBe(2);
@@ -787,7 +787,32 @@ describe("Phase 43: review.reviewerModel resolution & headless ensureHeadReviewB
     expect(batches.truncated).toBe(false);
     const combinedDiff = batches.batches.map((b) => b.diff).join("\n");
     expect(combinedDiff).toContain("[LOCKFILE DEPENDENCY SUMMARY: bun.lock]");
+    expect(combinedDiff).not.toContain("[LOCKFILE PREVIEW TRUNCATED:");
     expect(combinedDiff).toContain("export const v = 1;");
+
+    // Phase 51: large lockfile whose summary is truncated sets truncated=true and blocks DONE gate
+    fs.writeFileSync(
+      path.join(repoDir, "bun.lock"),
+      Array.from({ length: 120 }, (_, i) => `pkg-${i}: "2.0.${i}"`).join("\n") + "\n",
+      "utf8"
+    );
+    expect(run(["add", "bun.lock"]).status).toBe(0);
+    expect(run(["commit", "-m", "chore: large lockfile update"]).status).toBe(0);
+    const largeLock = collectCommitReviewBatches(repoDir, "HEAD", { maxDiffChars: 3000 });
+    expect(largeLock.truncated).toBe(true);
+    expect(largeLock.batches.map((b) => b.diff).join("\n")).toContain("[LOCKFILE PREVIEW TRUNCATED:");
+
+    const largeSha = run(["rev-parse", "HEAD"]).stdout.trim();
+    const truncatedMeta = parseReviewMetadata(
+      `Commit: ${largeSha}\nReviewComplete: false\nReviewedFiles: 1/1\nTruncated: true\nVerdict: APPROVE\n`
+    );
+    const gate = evaluateUnanimousDoneGate(
+      "DONE",
+      { verdict: "APPROVE", p0Count: 0, p1Count: 0, ...truncatedMeta },
+      { expectedCommitSha: largeSha, workingTreeClean: true, requireReview: true }
+    );
+    expect(gate.effectiveStatus).toBe("CONTINUE");
+    expect(gate.doneBlockedByReview).toBe(true);
 
     // Phase 49: minified assets remain visible and small maxDiffChars bounds total lockfile summary
     fs.writeFileSync(path.join(repoDir, "app.min.js"), "console.log(1);\n", "utf8");

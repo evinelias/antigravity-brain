@@ -57,29 +57,129 @@ export function buildConsultBrainSystemPrompt(): string {
   ].join("\n");
 }
 
+export const DEFAULT_PLANNER_MEMORY_BUDGET_CHARS = 10_000;
+export const DEFAULT_PLANNER_HANDOUT_BUDGET_CHARS = 12_000;
+export const DEFAULT_PLANNER_REVIEW_BUDGET_CHARS = 16_000;
+export const DEFAULT_PLANNER_TOTAL_BUDGET_CHARS = 52_000;
+
+function sliceSafeUtf16(text: string, maxLen: number): string {
+  if (maxLen <= 0) return "";
+  if (text.length <= maxLen) return text;
+  let end = maxLen;
+  const code = text.charCodeAt(end - 1);
+  if (code >= 0xd800 && code <= 0xdbff) {
+    end -= 1;
+  }
+  return text.slice(0, end);
+}
+
+export function budgetPlannerText(text: string, maxChars: number, label: string): string {
+  const trimmed = text.trim();
+  const limit = Math.max(0, Math.floor(maxChars));
+  if (limit === 0) return "";
+  if (trimmed.length <= limit) return trimmed;
+  const buildMarker = (omitted: number) =>
+    `\n[... ${label} truncated (${omitted} chars omitted to fit planner budget) ...]`;
+  // Reserve space for marker and avoid splitting UTF-16 surrogates
+  let keep = Math.max(0, limit - buildMarker(trimmed.length).length);
+  let sliced = sliceSafeUtf16(trimmed, keep);
+  let marker = buildMarker(Math.max(1, trimmed.length - sliced.length));
+  if (sliced.length + marker.length > limit) {
+    keep = Math.max(0, limit - marker.length);
+    sliced = sliceSafeUtf16(trimmed, keep);
+    marker = buildMarker(Math.max(1, trimmed.length - sliced.length));
+  }
+  const combined = `${sliced}${marker}`;
+  return combined.length <= limit ? combined : sliceSafeUtf16(combined, limit);
+}
+
 export function buildConsultBrainUserPrompt(opts: {
   memory: string;
   handout: string;
   review?: string;
   workerNote?: string;
+  budgets?: {
+    memoryChars?: number;
+    handoutChars?: number;
+    reviewChars?: number;
+    totalChars?: number;
+  };
 }): string {
-  const parts = [
-    "## MEMORY.md\n" + opts.memory.trim(),
-    "## HANDOUT.md\n" + opts.handout.trim(),
+  const memBudget = Math.max(40, opts.budgets?.memoryChars ?? DEFAULT_PLANNER_MEMORY_BUDGET_CHARS);
+  const handBudget = Math.max(40, opts.budgets?.handoutChars ?? DEFAULT_PLANNER_HANDOUT_BUDGET_CHARS);
+  const revBudget = Math.max(40, opts.budgets?.reviewChars ?? DEFAULT_PLANNER_REVIEW_BUDGET_CHARS);
+  const totalBudget = Math.max(120, opts.budgets?.totalChars ?? DEFAULT_PLANNER_TOTAL_BUDGET_CHARS);
+
+  const mkSection = (header: string, body: string, maxSectionChars: number, label: string): string => {
+    const allowedBody = Math.max(0, maxSectionChars - header.length);
+    const boundedBody = budgetPlannerText(body, allowedBody, label);
+    return `${header}${boundedBody}`;
+  };
+
+  interface PromptPart {
+    key: "memory" | "handout" | "review" | "note";
+    header: string;
+    rawBody: string;
+    label: string;
+    text: string;
+  }
+
+  const sections: PromptPart[] = [
+    {
+      key: "memory",
+      header: "## MEMORY.md\n",
+      rawBody: opts.memory.trim(),
+      label: "MEMORY.md",
+      text: mkSection("## MEMORY.md\n", opts.memory.trim(), memBudget, "MEMORY.md"),
+    },
+    {
+      key: "handout",
+      header: "## HANDOUT.md\n",
+      rawBody: opts.handout.trim(),
+      label: "HANDOUT.md",
+      text: mkSection("## HANDOUT.md\n", opts.handout.trim(), handBudget, "HANDOUT.md"),
+    },
   ];
+
   const reviewTrimmed = opts.review?.trim() ?? "";
   if (reviewTrimmed.length > 0) {
-    const capped =
-      reviewTrimmed.length > 16000
-        ? `${reviewTrimmed.slice(0, 16000)}\n\n[REVIEW.md truncated at 16000 chars]`
-        : reviewTrimmed;
-    parts.push("## REVIEW.md (Independent Critic)\n" + capped);
+    sections.push({
+      key: "review",
+      header: "## REVIEW.md (Independent Critic)\n",
+      rawBody: reviewTrimmed,
+      label: "REVIEW.md",
+      text: mkSection("## REVIEW.md (Independent Critic)\n", reviewTrimmed, revBudget, "REVIEW.md"),
+    });
   }
+
   const noteTrimmed = opts.workerNote?.trim() ?? "";
   if (noteTrimmed.length > 0) {
-    parts.push("## WORKER NOTE\n" + noteTrimmed);
+    sections.push({
+      key: "note",
+      header: "## WORKER NOTE\n",
+      rawBody: noteTrimmed,
+      label: "WORKER NOTE",
+      text: `## WORKER NOTE\n${noteTrimmed}`,
+    });
   }
-  return parts.join("\n\n---\n\n");
+
+  const sep = "\n\n---\n\n";
+  const render = () => sections.map((s) => s.text).join(sep);
+
+  // Trim in priority order: handout -> memory -> review -> note
+  const trimOrder: Array<PromptPart["key"]> = ["handout", "memory", "review", "note"];
+  for (const key of trimOrder) {
+    const rendered = render();
+    if (rendered.length <= totalBudget) break;
+    const part = sections.find((s) => s.key === key);
+    if (!part) continue;
+    const excess = rendered.length - totalBudget;
+    const targetSectionLen = Math.max(part.header.length, part.text.length - excess);
+    part.text = mkSection(part.header, part.rawBody, targetSectionLen, part.label);
+  }
+
+  const finalPrompt = render();
+  return finalPrompt.length <= totalBudget ? finalPrompt : sliceSafeUtf16(finalPrompt, totalBudget);
 }
 
 interface BridgeFile {

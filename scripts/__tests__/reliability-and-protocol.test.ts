@@ -3,8 +3,14 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   buildApplyStructuredContent,
+  buildConsultBrainUserPrompt,
+  budgetPlannerText,
   createSseDeltaParser,
   deduplicateAndBudgetContextFiles,
+  DEFAULT_PLANNER_HANDOUT_BUDGET_CHARS,
+  DEFAULT_PLANNER_MEMORY_BUDGET_CHARS,
+  DEFAULT_PLANNER_REVIEW_BUDGET_CHARS,
+  DEFAULT_PLANNER_TOTAL_BUDGET_CHARS,
   getRemainingRepairBudgetMs,
   isRepairTimeBudgetExceeded,
   parseSseStream,
@@ -264,5 +270,46 @@ describe("Phase 44: async verifyCmd & cumulative repair time budget", () => {
     const renderedTotal = manyRes.sections.reduce((acc, s) => acc + s.length, 0);
     expect(manyRes.totalChars).toBe(renderedTotal);
     expect(renderedTotal).toBeLessThanOrEqual(240);
+  });
+
+  test("Phase 51: planner context budgets bound MEMORY/HANDOUT/REVIEW/total while preserving priority", () => {
+    expect(DEFAULT_PLANNER_MEMORY_BUDGET_CHARS).toBe(10_000);
+    expect(DEFAULT_PLANNER_HANDOUT_BUDGET_CHARS).toBe(12_000);
+    expect(DEFAULT_PLANNER_REVIEW_BUDGET_CHARS).toBe(16_000);
+    expect(DEFAULT_PLANNER_TOTAL_BUDGET_CHARS).toBe(52_000);
+
+    // Short inputs pass through verbatim without truncation markers
+    const shortPrompt = buildConsultBrainUserPrompt({
+      memory: "short mem",
+      handout: "short hand",
+      review: "short rev",
+      workerNote: "short note",
+    });
+    expect(shortPrompt).not.toContain("truncated (");
+    expect(shortPrompt).toContain("short mem");
+    expect(shortPrompt).toContain("short note");
+
+    // Per-section cap + total cap enforcement preserving REVIEW.md and WORKER NOTE ahead of HANDOUT/MEMORY
+    const bounded = buildConsultBrainUserPrompt({
+      memory: "M".repeat(800),
+      handout: "H".repeat(800),
+      review: "R_KEEP_PRIORITY " + "R".repeat(300),
+      workerNote: "NOTE_KEEP_PRIORITY",
+      budgets: {
+        memoryChars: 250,
+        handoutChars: 250,
+        reviewChars: 350,
+        totalChars: 750,
+      },
+    });
+    expect(bounded.length).toBeLessThanOrEqual(750);
+    expect(bounded).toContain("R_KEEP_PRIORITY");
+    expect(bounded).toContain("NOTE_KEEP_PRIORITY");
+    expect(bounded).toContain("truncated (");
+
+    // UTF-16 surrogate pair safety
+    const emojiText = "A".repeat(49) + "🚀" + "B".repeat(20);
+    const safeSlice = budgetPlannerText(emojiText, 120, "EMOJI");
+    expect(safeSlice.length).toBeLessThanOrEqual(120);
   });
 });
