@@ -28,11 +28,12 @@ curl -fsSL https://raw.githubusercontent.com/evinelias/antigravity-brain/main/in
 ## Architecture
 
 - **Cross-Platform Runtime (`scripts/lib/platform.ts`, `scripts/setup.ts`)**: Shared OS-aware process, path, and binary resolution helpers powering portable setup and service management across Windows, Linux, and macOS.
-- **Control Panel (`[http://127.0.0.1:20129](http://127.0.0.1:20129)`)**: Guided 1–2 onboarding, live service health, quota/routing telemetry (`GET /api/status` with TTL cache), and zero-config MCP key provisioning (`.omniroute-data/mcp-bridge.json`).
-- **OmniRoute (`[http://127.0.0.1:20128](http://127.0.0.1:20128)`)**: Priority router managing `brain-think` (`gemini-4-neon-thinking`) and `brain-code` (`gemini-4-hydrogen` → `gemini-4-neon-thinking`), alongside `brain-combo`, backed by:
+- **Control Panel (`http://127.0.0.1:20129`)**: Modular 4-view sidebar dashboard (`#overview`, `#quotas`, `#routing`, `#settings`), unified Gemini Web + ChatGPT/Codex quota & usage telemetry (`GET /api/status` `quotas.geminiWeb` and `quotas.codex` with TTL cache), live Reviewer Target Model picker, and zero-config MCP key provisioning (`.omniroute-data/mcp-bridge.json`).
+- **OmniRoute (`http://127.0.0.1:20128`)**: Priority router managing `brain-think` (`gemini-4-neon-thinking`), `brain-code` (`gemini-4-hydrogen` → `gemini-4-neon-thinking`), `brain-combo`, and opt-in `brain-review` (ranked Codex/ChatGPT reviewer chain), backed by:
   1. **Gemini Web (`gemini-web2api-go`)** (`127.0.0.1:8083`, `gemini-4-neon-thinking` & `gemini-4-hydrogen`)
-  2. **Antigravity IDE** (last-resort fallback when external quota is depleted)
-- **MCP Server (`scripts/brain-mcp.ts`)**: Exposes `check_brain_status`, `consult_brain`, and `consult_brain_apply` over stdio with streaming SSE, 5s MCP progress heartbeats, path-safe direct-to-disk writes, surgical `===PATCH:===` diffs, automatic `.orchestrator/history/backups/` snapshots, and `verifyCmd` auto-repair inside `consult_brain_apply`.
+  2. **ChatGPT / Codex OAuth** (opt-in post-commit reviewer via `brain-review`)
+  3. **Antigravity IDE** (last-resort fallback when external quota is depleted)
+- **MCP Server (`scripts/brain-mcp.ts`)**: Exposes `check_brain_status`, `consult_brain`, `consult_brain_apply`, and `review_commit` over stdio with streaming SSE, 5s MCP progress heartbeats, path-safe direct-to-disk writes, surgical `===PATCH:===` diffs, transactional staging/rollback with `.orchestrator/history/backups/`, and `verifyCmd` auto-repair.
 
 ## Autonomous Orchestration: Two Workflows
 
@@ -79,19 +80,21 @@ The headless runner maintains file-backed memory in `.orchestrator/` (`MEMORY.md
      bun run stop    # Cleanly stop all services
      bun run test    # Run unit tests
      ```
-2. Open **`http://127.0.0.1:20129`** and follow the **1–2–3 Guided Setup** (or open **Customize & Settings** first to choose a single-provider mode) to connect your **Secondary Google Account B**.
+2. Open **`http://127.0.0.1:20129`** and use the **Overview** view to connect your **Secondary Google Account B** (Gemini Web) and optionally link **ChatGPT / Codex** for post-commit code reviews.
 3. Start orchestrating:
    - **Headless (0% IDE quota)**: Run `bun run scripts/brain-runner.ts --goal "..." --verify "..." --max-turns 10` (defaults to `.omniroute-data/brain-settings.json`, or pass `--max-turns unlimited` / `--max-repair unlimited`).
    - **Inside Antigravity IDE**: Click **Refresh** under **Manage MCP Servers**, then invoke `/brain-orchestrator` in any workspace.
 
-## Customization & Provider Modes
+## Customization, Quotas & Review
 
-Open the collapsible **Customize & Settings** panel at `http://127.0.0.1:20129` (backed by `GET`/`POST /api/settings` and persisted in `.omniroute-data/brain-settings.json`):
+Use the sidebar in the Control Panel (`http://127.0.0.1:20129`) to switch between **Overview**, **Quotas**, **Routing**, and **Settings** (backed by `GET`/`POST /api/settings` and persisted in `.omniroute-data/brain-settings.json`):
 
-- **Web Routing & Model Controls**:
+- **Unified Quotas (`#quotas`)**: Side-by-side Gemini Web rate-limit/usage bars (`RPM`, `RPH`, `In-Flight`, success rate, latency, cookie/model counts) and ChatGPT/Codex connection state, token/cache usage, cost, and review call counts from `GET /api/status`.
+- **Web Routing & Model Controls (`#routing`, `#settings`)**:
   - `web-only` architecture: Sign in to Gemini Web (`8083`) and route `brain-think` (`webThinkModel`, default `gemini-4-neon-thinking`) and `brain-code` (`webCodeModel`, default `gemini-4-hydrogen`, falling back to `webThinkModel`) through `gemini-web2api-go`.
+- **Opt-In Post-Commit Review (`brain-review`)**: Enable `review.enabled` in **Settings**, choose `auto` (ranked chain: `gpt-6.2-sol-medium` → `gpt-6-luna-high` / `gpt-5.6-terra` / `gpt-6-luna-medium` → `codex-auto-review`) or pin a specific `codex/*` model, and let `review_commit` + `consult_brain` (`includeReview`) triage `P0`/`P1` findings into `.orchestrator/NEXT_TASK.md`.
 - **Limit Controls**: Override `webThinkModel` / `webCodeModel`, set `maxRepairAttempts` (`0+` or `unlimited`, guarded by a no-op circuit breaker) and `runnerMaxTurns` (`1+` or `unlimited`), tune `requestTimeoutSec` (`30–1800`), `mcpProgressHeartbeatMs` (`1000–30000`), and toggle `workflow.autoPushOnPhaseComplete`.
-- **Workspace & Execution Security**: Configure `security.allowedWorkspaces` (or **Allowed Workspaces** in the Control Panel) to restrict MCP workspace access; `.orchestrator/` is protected from worker writes (including symlink aliases), `readHandoutFile()` enforces canonical workspace containment, `verifyCmd` runs shell-free (`shell: false`), and multi-file edits use transactional staging with collision-free backups and rollback.
+- **Workspace & Execution Security**: Configure `security.allowedWorkspaces` (or **Allowed Workspaces** in **Settings**) to restrict MCP workspace access; `.orchestrator/` is protected from worker writes (including symlink aliases), `readHandoutFile()` enforces canonical workspace containment, `verifyCmd` runs shell-free (`shell: false`), and multi-file edits use transactional staging with collision-free backups and rollback.
 
 ## Security & Privacy
 

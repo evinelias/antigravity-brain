@@ -6,9 +6,9 @@ description: Autonomous worker loop for executing scoped tasks from OmniRoute's 
 # Brain Orchestrator Worker Loop
 
 ## 3-Agent Roles (External-First, Lightweight Monitor)
-- **Antigravity IDE (Lightweight Dispatcher & Monitor)**: dispatches tasks to `consult_brain` / `consult_brain_apply`, monitors progress/verification output, writes factual `HANDOUT.md`, and commits/pushes verified phases. **Do not** manually explore, read large files, or implement code yourself when Brain Code is available—delegate implementation to `consult_brain_apply` (`protocol: "auto"` / Brain 2.0 tool-calling) and only fall back to native IDE edits if external providers are exhausted or `NEED_HUMAN` is returned.
-- **Brain Think (`consult_brain` → `brain-think`)**: architecture, unbiased audits, task scoping, and **sole authority** over `ORCHESTRATOR_STATUS`.
-- **Brain Code (`consult_brain_apply` → `brain-code`, Brain 2.0)**: autonomous multi-step coding agent (`read_file`, `apply_patch`, `run_verify`) with transactional backups/rollback and `verifyCmd` auto-repair.
+- **Antigravity IDE (Lightweight Dispatcher & Monitor)**: dispatches tasks to `consult_brain`, `consult_brain_apply`, and `review_commit`, monitors progress/verification output, writes factual `HANDOUT.md`, and commits/pushes verified phases. **Do not** manually explore, read large files, or implement code yourself when Brain Code is available—delegate implementation to `consult_brain_apply` (using the `===FILE:===` / `===PATCH:===` structured block pipeline with `contextFiles` and `verifyCmd`) and only fall back to native IDE edits if external providers are exhausted or `NEED_HUMAN` is returned.
+- **Brain Think (`consult_brain` → `brain-think`)**: architecture, unbiased audits, `P0`/`P1` review triage, task scoping, and **sole authority** over `ORCHESTRATOR_STATUS`.
+- **Brain Code (`consult_brain_apply` → `brain-code`)**: autonomous coding agent generating `===FILE:===` / `===PATCH:===` blocks applied transactionally with backups/rollback and `verifyCmd` auto-repair.
 
 ## Strict Worker Neutrality
 - The worker MUST NEVER ask, nudge, hint, or recommend that the Brain Orchestrator return `DONE`, `CONTINUE`, or `NEED_HUMAN` in either `HANDOUT.md` or the `note` parameter of `consult_brain` / `consult_brain_apply`.

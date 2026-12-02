@@ -2,23 +2,24 @@
 
 ## Project Stack
 - **Runtime**: Bun (`>= 1.1`) + Node.js (`>= 20`, for OmniRoute runtime) across Windows, Linux, and macOS
-- **Cross-Platform Helpers**: `scripts/lib/platform.ts`, `scripts/setup.ts` (auto-installs `omniroute` via `bun add` and downloads `AIStudio2API` / `gemini-web2api-go` from GitHub Releases), plus `install.ps1` / `install.sh` one-line installers
-- **Control Panel**: `scripts/control-panel.ts` (`Bun.serve` on `http://127.0.0.1:20129`) + `scripts/control-panel-ui.ts` (`renderControlPanelHtml()` dark/glass UI with guided onboarding & progressive disclosure)
+- **Cross-Platform Helpers**: `scripts/lib/platform.ts`, `scripts/setup.ts` (auto-installs `omniroute` via `bun add` and downloads `gemini-web2api-go` from GitHub Releases), plus `install.ps1` / `install.sh` one-line installers
+- **Control Panel**: `scripts/control-panel.ts` (`Bun.serve` on `http://127.0.0.1:20129`) + modular UI (`scripts/ui/styles.ts`, `scripts/ui/sections.ts`, `scripts/ui/client.ts`, and `scripts/control-panel-ui.ts` facade) with accessible 4-view sidebar navigation (`#overview`, `#quotas`, `#routing`, `#settings`)
 - **Orchestrator**: OmniRoute (`3.8.54`, local install in `tools/omniroute/`, `http://127.0.0.1:20128`)
 - **Web Providers**:
-  - `AIStudio2API` (`v0.3.16`, `tools/aistudio2api/`, `http://127.0.0.1:2048`, data in `.aistudio2api-data/`)
   - `gemini-web2api-go` (`v4.33.1`, `tools/gemini-web2api/`, `http://127.0.0.1:8083`, config/DB in `.gemini-web2api-data/`)
-- **Routing Strategy**: Dual-combo Web-first routing inside OmniRoute:
-  - `brain-think`: `gemini-web2api-go` (`gemini-4-neon-thinking`) primary → `AIStudio2API` (`gemini-4-hydrogen`) fallback
-  - `brain-code`: `AIStudio2API` (`gemini-4-hydrogen`) primary → `gemini-web2api-go` (`gemini-4-neon-thinking`) fallback
+  - ChatGPT / Codex OAuth (opt-in post-commit reviewer via OmniRoute `brain-review`)
+- **Routing Strategy**: Web-first routing inside OmniRoute:
+  - `brain-think`: `gemini-web2api-go` (`gemini-4-neon-thinking`)
+  - `brain-code`: `gemini-web2api-go` (`gemini-4-hydrogen`) primary → `gemini-4-neon-thinking` fallback
   - `brain-combo`: backward-compatible alias (`gemini-4-neon-thinking` → `gemini-4-hydrogen`)
-- **Live Telemetry**: `GET http://127.0.0.1:20129/api/status` aggregates upstream status/telemetry concurrently via `Promise.allSettled` (`2500 ms` timeout) with a `4000 ms` TTL cache + in-flight deduplication (`?fresh=1` bypass) and `routingState` (`PRIMARY` / `FALLBACK` / `UNAVAILABLE`).
-- **MCP Server**: TypeScript (`scripts/brain-mcp.ts`) using `@modelcontextprotocol/sdk` (`StdioServerTransport`) and `zod` (auto-reads `.omniroute-data/mcp-bridge.json`, streams via `streamOmniRouteCompletion` with `5000 ms` MCP progress heartbeats and `300s` timeout, and provides `check_brain_status`, `consult_brain`, and `consult_brain_apply` with `===FILE:===`/`===PATCH:===`, `verifyCmd` auto-repair, and `.orchestrator/history/backups/`).
+  - `brain-review`: opt-in ranked Codex review chain (`selectReviewComboTargets()` in `scripts/control-panel.ts`: `gpt-6.2-sol-medium` → `gpt-6-luna-high` / `gpt-5.6-terra` / `gpt-6-luna-medium` → `codex-auto-review` → catch-all `[P1]` guard)
+- **Live Telemetry & Quotas**: `GET http://127.0.0.1:20129/api/status` aggregates upstream status/telemetry concurrently via `Promise.allSettled` (`2500 ms` timeout) with a `4000 ms` TTL cache + in-flight deduplication (`?fresh=1` bypass), `routingState` (`PRIMARY` / `FALLBACK` / `UNAVAILABLE`), and `extractProviderQuotas()` (`quotas.geminiWeb` + `quotas.codex`, zero extra polling).
+- **MCP Server**: TypeScript (`scripts/brain-mcp.ts`) using `@modelcontextprotocol/sdk` (`StdioServerTransport`) and `zod` (auto-reads `.omniroute-data/mcp-bridge.json`, streams via `streamOmniRouteCompletion` with `5000 ms` MCP progress heartbeats and `300s` timeout, and provides `check_brain_status`, `consult_brain` with `includeReview` `P0`/`P1` triage, `consult_brain_apply` with single-protocol `===FILE:===`/`===PATCH:===` transactional staging/rollback, `verifyCmd` auto-repair, and `.orchestrator/history/backups/`, plus `review_commit` via `scripts/lib/git-review.ts` writing `.orchestrator/REVIEW.md`).
 - **Headless Runner**: `scripts/brain-runner.ts` executes the full `brain-think → brain-code → verifyCmd` loop outside Antigravity IDE (0% IDE quota).
 
 ## Architecture Decisions
-- **Localhost-only binding**: All services bind strictly to `127.0.0.1` (`20129`, `20128`, `2048`, `8083`, `9225` temporary Chrome CDP), never `0.0.0.0`.
-- **Repo-isolated runtime**: All binaries, data dirs (`.omniroute-data/`, `.aistudio2api-data/`, `.gemini-web2api-data/`), temp files (`.tmp-runtime/`), browser login profile (`.tmp-runtime/gemini-login-profile`), logs, and caches stay inside the repository root.
+- **Localhost-only binding**: All services bind strictly to `127.0.0.1` (`20129`, `20128`, `8083`, `9225` temporary Chrome CDP), never `0.0.0.0`.
+- **Repo-isolated runtime**: All binaries, data dirs (`.omniroute-data/`, `.gemini-web2api-data/`), temp files (`.tmp-runtime/`), browser login profile (`.tmp-runtime/gemini-login-profile`), logs, and caches stay inside the repository root.
 - **Zero-config MCP bridge**: `control-panel.ts` auto-mints an `antigravity-mcp` key in OmniRoute and writes `.omniroute-data/mcp-bridge.json`; `brain-mcp.ts` reads it automatically without storing secrets in `mcp_config.json`.
 - **File-backed memory loop**: State is passed via `.orchestrator/MEMORY.md`, `.orchestrator/NEXT_TASK.md`, and `handout.md` / `.orchestrator/HANDOUT.md`, with timestamped snapshots archived in `.orchestrator/history/`.
 
@@ -54,3 +55,4 @@
 - Phase 33: Added opt-in, fail-soft independent post-commit code review (`scripts/lib/git-review.ts`, `review_commit` MCP tool writing `.orchestrator/REVIEW.md`, `review` settings in `scripts/lib/settings.ts` & Control Panel UI, `brainReview` status in `scripts/control-panel.ts`), upgraded `consult_brain` (`buildConsultBrainSystemPrompt`, `buildConsultBrainUserPrompt`, `includeReview`) to triage `P0`/`P1` findings and emit structured master prompts, and added `scripts/__tests__/review-loop.test.ts`.
 - Phase 34: Added ranked `selectReviewComboTargets()` (Tier 1 `gpt-6.2-sol-medium` → Tier 2 `gpt-6-luna-high` / `gpt-5.6-terra` / `gpt-6-luna-medium` → Tier 3 `codex-auto-review` → Tier 4 catch-all `[P1]` guard), `review.reviewerModel` (`"auto"` or pinned `codex/*`), and live Reviewer Target Model picker + active chain display in Control Panel UI.
 - Phase 35: Modularized Control Panel UI into `scripts/ui/styles.ts`, `scripts/ui/sections.ts`, `scripts/ui/client.ts` + thin `scripts/control-panel-ui.ts` facade with accessible 4-view sidebar navigation (`#overview`, `#quotas`, `#routing`, `#settings`), exposed additive `quotas.geminiWeb` & `quotas.codex` via `extractProviderQuotas()` in `scripts/control-panel.ts` (zero extra polling), and added `scripts/__tests__/control-panel-ui.test.ts`.
+- Phase 36: Synced `README.md`, `.agents/skills/brain-orchestrator/SKILL.md`, and active sections of `.orchestrator/MEMORY.md` with Phases 32–35 (removed stale AI Studio/`2048`/Brain 2.0 `--protocol` references and documented modular 4-view Control Panel, unified quotas, `brain-review`, and `review_commit`).
