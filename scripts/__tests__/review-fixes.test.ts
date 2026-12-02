@@ -1,0 +1,214 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { canonicalizeWithNearestAncestor, resolveSafeTargetPath } from "../brain-mcp.ts";
+import {
+  parseApplyResult,
+  parseArgs as parseRunnerArgs,
+  runHeadlessLoop,
+  type McpClientLike,
+} from "../brain-runner.ts";
+import { verifyDownloadedFile } from "../setup.ts";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = path.resolve(".tmp-runtime", `${prefix}-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`);
+  fs.mkdirSync(dir, { recursive: true });
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("Phase 23: NEED_HUMAN & Status parsing", () => {
+  test("parses Status: NEED_HUMAN, ORCHESTRATOR_STATUS: NEED_HUMAN, DONE, CONTINUE, and structuredContent", () => {
+    const statusNeedHuman = parseApplyResult({
+      content: [{ type: "text", text: "Model: brain-code\nStatus: NEED_HUMAN\nAppliedCount: 1\nVerifyStatus: PASS" }],
+    });
+    expect(statusNeedHuman.parsedStatus).toBe("NEED_HUMAN");
+    expect(statusNeedHuman.needHuman).toBe(true);
+    expect(statusNeedHuman.shouldHalt).toBe(true);
+    expect(statusNeedHuman.haltReason).toBe("NEED_HUMAN");
+
+    const orchNeedHuman = parseApplyResult({
+      content: [{ type: "text", text: "AppliedCount: 0\nVerifyStatus: SKIPPED\nORCHESTRATOR_STATUS: NEED_HUMAN" }],
+    });
+    expect(orchNeedHuman.needHuman).toBe(true);
+    expect(orchNeedHuman.haltReason).toBe("NEED_HUMAN");
+
+    const statusDone = parseApplyResult({
+      content: [{ type: "text", text: "Status: DONE\nAppliedCount: 1\nVerifyStatus: PASS" }],
+    });
+    expect(statusDone.parsedStatus).toBe("DONE");
+    expect(statusDone.needHuman).toBe(false);
+    expect(statusDone.shouldHalt).toBe(false);
+
+    const statusContinue = parseApplyResult({
+      content: [{ type: "text", text: "Status: CONTINUE\nAppliedCount: 1\nVerifyStatus: PASS" }],
+    });
+    expect(statusContinue.parsedStatus).toBe("CONTINUE");
+    expect(statusContinue.shouldHalt).toBe(false);
+
+    const structuredPrecedence = parseApplyResult({
+      content: [{ type: "text", text: "Status: CONTINUE\nAppliedCount: 1\nVerifyStatus: PASS" }],
+      structuredContent: {
+        parsedStatus: "NEED_HUMAN",
+        appliedCount: 1,
+        appliedFiles: ["src/a.ts"],
+        verifyStatus: "PASS",
+      },
+    });
+    expect(structuredPrecedence.parsedStatus).toBe("NEED_HUMAN");
+    expect(structuredPrecedence.needHuman).toBe(true);
+    expect(structuredPrecedence.appliedFiles).toEqual(["src/a.ts"]);
+  });
+});
+
+describe("Phase 23: headless runner handout persistence & NEED_HUMAN halt", () => {
+  test("updates .orchestrator/HANDOUT.md after consult_brain_apply before next consult_brain turn", async () => {
+    const ws = makeTempDir("runner-e2e");
+    fs.mkdirSync(path.join(ws, ".orchestrator"), { recursive: true });
+    fs.writeFileSync(path.join(ws, ".orchestrator", "MEMORY.md"), "# Memory\n", "utf8");
+    fs.writeFileSync(path.join(ws, ".orchestrator", "NEXT_TASK.md"), "# Task 1\n", "utf8");
+    fs.writeFileSync(path.join(ws, ".orchestrator", "HANDOUT.md"), "# Initial Handout\n", "utf8");
+
+    let seenHandoutOnTurn2 = "";
+    let thinkTurn = 0;
+
+    const mockClient: McpClientLike = {
+      async callTool({ name }) {
+        if (name === "consult_brain") {
+          thinkTurn += 1;
+          if (thinkTurn === 1) {
+            return { content: [{ type: "text", text: "ORCHESTRATOR_STATUS: CONTINUE\nShouldStop: false" }] };
+          }
+          seenHandoutOnTurn2 = fs.readFileSync(path.join(ws, ".orchestrator", "HANDOUT.md"), "utf8");
+          return { content: [{ type: "text", text: "ORCHESTRATOR_STATUS: DONE\nShouldStop: true\nStopReason: status_done" }] };
+        }
+        if (name === "consult_brain_apply") {
+          return {
+            content: [
+              {
+                type: "text",
+                text: [
+                  "Model: brain-code",
+                  "Status: CONTINUE",
+                  "AppliedCount: 1",
+                  "VerifyStatus: PASS",
+                  "Files:",
+                  "- src/feature.ts (created, 10 lines, 200 bytes)",
+                ].join("\n"),
+              },
+            ],
+          };
+        }
+        throw new Error(`Unexpected tool: ${name}`);
+      },
+    };
+
+    const cfg = parseRunnerArgs(["--workspace", ws, "--verify", "bun test", "--max-turns", "5"]);
+    const exitCode = await runHeadlessLoop(cfg, mockClient, new Map(), { log: () => {} });
+    expect(exitCode).toBe(0);
+    expect(thinkTurn).toBe(2);
+    expect(seenHandoutOnTurn2).toContain("Headless Runner Turn 1");
+    expect(seenHandoutOnTurn2).toContain("src/feature.ts");
+    expect(seenHandoutOnTurn2).toContain("Verify Status**: PASS");
+  });
+
+  test("halts cleanly with exit code 2 when consult_brain_apply returns Status: NEED_HUMAN", async () => {
+    const ws = makeTempDir("runner-need-human");
+    fs.mkdirSync(path.join(ws, ".orchestrator"), { recursive: true });
+    fs.writeFileSync(path.join(ws, ".orchestrator", "MEMORY.md"), "# Memory\n", "utf8");
+    fs.writeFileSync(path.join(ws, ".orchestrator", "NEXT_TASK.md"), "# Task 1\n", "utf8");
+    fs.writeFileSync(path.join(ws, ".orchestrator", "HANDOUT.md"), "# Initial Handout\n", "utf8");
+
+    let thinkCalls = 0;
+    const mockClient: McpClientLike = {
+      async callTool({ name }) {
+        if (name === "consult_brain") {
+          thinkCalls += 1;
+          return { content: [{ type: "text", text: "ORCHESTRATOR_STATUS: CONTINUE\nShouldStop: false" }] };
+        }
+        if (name === "consult_brain_apply") {
+          return {
+            content: [{ type: "text", text: "Model: brain-code\nStatus: NEED_HUMAN\nAppliedCount: 0\nVerifyStatus: SKIPPED" }],
+          };
+        }
+        throw new Error(`Unexpected tool: ${name}`);
+      },
+    };
+
+    const cfg = parseRunnerArgs(["--workspace", ws, "--max-turns", "5"]);
+    const exitCode = await runHeadlessLoop(cfg, mockClient, new Map(), { log: () => {} });
+    expect(exitCode).toBe(2);
+    expect(thinkCalls).toBe(1);
+    const updatedHandout = fs.readFileSync(path.join(ws, ".orchestrator", "HANDOUT.md"), "utf8");
+    expect(updatedHandout).toContain("Apply Status**: NEED_HUMAN");
+  });
+});
+
+describe("Phase 23: fail-closed SHA-256 verification", () => {
+  test("fails closed when expectedSha256 is null unless allowUnverified is true, and always fails on mismatch", () => {
+    const dir = makeTempDir("sha-fail-closed");
+    const filePath = path.join(dir, "asset.bin");
+    fs.writeFileSync(filePath, "release-bytes", "utf8");
+    const validHash = crypto.createHash("sha256").update("release-bytes").digest("hex");
+
+    expect(() => verifyDownloadedFile(filePath, null, { allowUnverified: false })).toThrow(/No SHA-256 checksum/);
+
+    const warnings: string[] = [];
+    expect(() =>
+      verifyDownloadedFile(filePath, null, {
+        allowUnverified: true,
+        warn: (m) => warnings.push(m),
+      })
+    ).not.toThrow();
+    expect(warnings.length).toBe(1);
+
+    expect(() =>
+      verifyDownloadedFile(filePath, "0".repeat(64), { allowUnverified: true })
+    ).toThrow(/SHA-256 verification failed/);
+
+    expect(() => verifyDownloadedFile(filePath, validHash, { allowUnverified: false })).not.toThrow();
+  });
+});
+
+describe("Phase 23: multi-hop circular symlink detection", () => {
+  test("rejects 2-hop and 3-hop symlink cycles cleanly", () => {
+    const baseDir = makeTempDir("symlink-cycles");
+    const wsDir = path.join(baseDir, "workspace");
+    fs.mkdirSync(wsDir, { recursive: true });
+
+    const a2 = path.join(wsDir, "a2");
+    const b2 = path.join(wsDir, "b2");
+    const a3 = path.join(wsDir, "a3");
+    const b3 = path.join(wsDir, "b3");
+    const c3 = path.join(wsDir, "c3");
+
+    try {
+      fs.symlinkSync(b2, a2, "file");
+      fs.symlinkSync(a2, b2, "file");
+      expect(() => canonicalizeWithNearestAncestor(a2)).toThrow(/cycle/i);
+      expect(() => resolveSafeTargetPath(wsDir, "a2")).toThrow(/cycle/i);
+
+      fs.symlinkSync(b3, a3, "file");
+      fs.symlinkSync(c3, b3, "file");
+      fs.symlinkSync(a3, c3, "file");
+      expect(() => canonicalizeWithNearestAncestor(a3)).toThrow(/cycle/i);
+      expect(() => resolveSafeTargetPath(wsDir, "a3")).toThrow(/cycle/i);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== "EPERM" && code !== "EACCES") {
+        throw err;
+      }
+      console.log("[test] Skipping file symlink cycle check due to OS privilege restriction:", code);
+    }
+  });
+});

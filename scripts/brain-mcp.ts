@@ -439,31 +439,40 @@ function isWithinCanonicalRoot(canonicalRoot: string, candidatePath: string): bo
   return Boolean(rel) && !rel.startsWith("..") && !path.isAbsolute(rel);
 }
 
-function canonicalizeWithNearestAncestor(targetPath: string): string {
+export const MAX_SYMLINK_DEPTH = 40;
+
+export function canonicalizeWithNearestAncestor(
+  targetPath: string,
+  visited: Set<string> = new Set<string>(),
+  depth = 0
+): string {
+  if (depth > MAX_SYMLINK_DEPTH) {
+    throw new Error(`Symlink depth exceeded (${MAX_SYMLINK_DEPTH}) while resolving path: ${targetPath}`);
+  }
   const trail: string[] = [];
   let cursor = targetPath;
   while (true) {
     try {
       const st = lstatSync(cursor);
       if (st.isSymbolicLink()) {
-        try {
-          const real = realpathSync(cursor);
-          return trail.length > 0 ? path.join(real, ...trail) : real;
-        } catch {
-          const linkTarget = readlinkSync(cursor);
-          const resolvedLink = path.resolve(path.dirname(cursor), linkTarget);
-          if (resolvedLink === cursor) {
-            throw new Error(`Self-referential symlink blocked: ${targetPath}`);
-          }
-          const canonicalLink = canonicalizeWithNearestAncestor(resolvedLink);
-          return trail.length > 0 ? path.join(canonicalLink, ...trail) : canonicalLink;
+        const normalizedCursor = path.resolve(cursor);
+        if (visited.has(normalizedCursor)) {
+          throw new Error(`Symlink cycle detected while resolving path: ${normalizedCursor}`);
         }
+        visited.add(normalizedCursor);
+        const linkTarget = readlinkSync(cursor);
+        const resolvedLink = path.resolve(path.dirname(cursor), linkTarget);
+        if (visited.has(resolvedLink)) {
+          throw new Error(`Symlink cycle detected while resolving path: ${resolvedLink}`);
+        }
+        const canonicalLink = canonicalizeWithNearestAncestor(resolvedLink, visited, depth + 1);
+        return trail.length > 0 ? path.join(canonicalLink, ...trail) : canonicalLink;
       }
       const real = realpathSync(cursor);
       return trail.length > 0 ? path.join(real, ...trail) : real;
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
-      if (code && code !== "ENOENT") {
+      if (code !== "ENOENT") {
         throw err;
       }
       const parent = path.dirname(cursor);
@@ -1228,6 +1237,16 @@ server.registerTool(
 
     return {
       content: [{ type: "text" as const, text: manifestLines.join("\n") }],
+      structuredContent: {
+        parsedStatus,
+        shouldStop: guardrail.shouldStop,
+        stopReason: guardrail.stopReason,
+        appliedCount: applied.length,
+        appliedFiles: applied.map((f) => f.path),
+        verifyStatus,
+        verifyPassed: verifyStatus === "PASS",
+        repairAttempts,
+      },
     };
   }
 );

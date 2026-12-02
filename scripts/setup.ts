@@ -11,12 +11,14 @@ interface CliOptions {
   dryRun: boolean;
   noStart: boolean;
   latest: boolean;
+  allowUnverified: boolean;
 }
 
 function parseArgs(argv: string[]): CliOptions {
   let dryRun = false;
   let noStart = false;
   let latest = false;
+  let allowUnverified = false;
 
   for (const arg of argv) {
     if (arg === "--dry-run" || arg === "-DryRun") {
@@ -25,13 +27,15 @@ function parseArgs(argv: string[]): CliOptions {
       noStart = true;
     } else if (arg === "--latest") {
       latest = true;
+    } else if (arg === "--allow-unverified") {
+      allowUnverified = true;
     } else if (arg === "--help" || arg === "-h") {
-      console.log("Usage: bun run scripts/setup.ts [--dry-run] [--no-start] [--latest]");
+      console.log("Usage: bun run scripts/setup.ts [--dry-run] [--no-start] [--latest] [--allow-unverified]");
       process.exit(0);
     }
   }
 
-  return { dryRun, noStart, latest };
+  return { dryRun, noStart, latest, allowUnverified };
 }
 
 function logStep(step: string, message: string): void {
@@ -200,11 +204,34 @@ async function resolveAssetExpectedSha256(
   return null;
 }
 
+export function verifyDownloadedFile(
+  filePath: string,
+  expectedSha256: string | null | undefined,
+  opts?: { allowUnverified?: boolean; warn?: (msg: string) => void; assetLabel?: string }
+): void {
+  const label = opts?.assetLabel ?? path.basename(filePath);
+  if (expectedSha256 && expectedSha256.trim().length > 0) {
+    if (!verifySha256(filePath, expectedSha256)) {
+      throw new Error(`SHA-256 verification failed for ${label} (expected ${expectedSha256})`);
+    }
+    return;
+  }
+  if (opts?.allowUnverified) {
+    const warnFn = opts.warn ?? ((m: string) => logStep("warn", m));
+    warnFn(`No SHA-256 checksum available for ${label}; proceeding due to --allow-unverified.`);
+    return;
+  }
+  throw new Error(
+    `No SHA-256 checksum available for ${label}. Refusing unverified download (pass --allow-unverified to bypass).`
+  );
+}
+
 async function downloadToFile(
   url: string,
   destPath: string,
   tmpDir: string,
-  expectedSha256?: string | null
+  expectedSha256?: string | null,
+  allowUnverified = false
 ): Promise<void> {
   ensureDir(tmpDir, false);
   const partPath = path.join(
@@ -224,10 +251,11 @@ async function downloadToFile(
     }
     fs.writeFileSync(partPath, Buffer.from(buf));
 
+    verifyDownloadedFile(partPath, expectedSha256, {
+      allowUnverified,
+      assetLabel: path.basename(destPath),
+    });
     if (expectedSha256) {
-      if (!verifySha256(partPath, expectedSha256)) {
-        throw new Error(`SHA-256 verification failed for ${path.basename(destPath)} (expected ${expectedSha256})`);
-      }
       logStep("providers", `Verified SHA-256 for ${path.basename(destPath)}`);
     }
 
@@ -278,7 +306,7 @@ async function ensureProviderBinaries(repoRoot: string, tmpDir: string, options:
     ensureDir(targetDir, false);
     const destPath = path.join(targetDir, geminiExe);
     const expectedSha = await resolveAssetExpectedSha256(asset, assets);
-    await downloadToFile(asset.browser_download_url, destPath, tmpDir, expectedSha);
+    await downloadToFile(asset.browser_download_url, destPath, tmpDir, expectedSha, options.allowUnverified);
     if (process.platform !== "win32") {
       fs.chmodSync(destPath, 0o755);
     }
@@ -312,7 +340,7 @@ async function ensureProviderBinaries(repoRoot: string, tmpDir: string, options:
     ensureDir(targetDir, false);
     const archivePath = path.join(tmpDir, asset.name);
     const expectedSha = await resolveAssetExpectedSha256(asset, assets);
-    await downloadToFile(asset.browser_download_url, archivePath, tmpDir, expectedSha);
+    await downloadToFile(asset.browser_download_url, archivePath, tmpDir, expectedSha, options.allowUnverified);
     try {
       const extractCmd =
         process.platform !== "win32" && asset.name.toLowerCase().endsWith(".zip")

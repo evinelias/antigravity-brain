@@ -112,8 +112,10 @@ export function filterExistingContextFiles(
 export interface ParsedApplyResult {
   rawText: string;
   isError: boolean;
+  parsedStatus: "CONTINUE" | "DONE" | "NEED_HUMAN" | "INVALID_OR_MISSING";
   verifyStatus: "PASS" | "FAIL" | "SKIPPED" | "UNKNOWN";
   appliedCount: number | null;
+  appliedFiles: string[];
   needHuman: boolean;
   shouldHalt: boolean;
   haltReason?: string;
@@ -125,10 +127,21 @@ export function parseApplyResult(result: unknown): ParsedApplyResult {
   const structured = res?.structuredContent;
   const isError = Boolean(res?.isError);
 
+  const statusMatch = rawText.match(/(?:^|\r?\n)\s*(?:ORCHESTRATOR_STATUS|Status)\s*:\s*(CONTINUE|DONE|NEED_HUMAN)/i);
+  const rawStatus = String(structured?.parsedStatus ?? statusMatch?.[1] ?? "INVALID_OR_MISSING").toUpperCase();
+  const parsedStatus: ParsedApplyResult["parsedStatus"] =
+    rawStatus === "CONTINUE" || rawStatus === "DONE" || rawStatus === "NEED_HUMAN"
+      ? rawStatus
+      : "INVALID_OR_MISSING";
+
   const verifyMatch = rawText.match(/VerifyStatus\s*:\s*(PASS|FAIL|SKIPPED)/i);
   const verifyRaw = String(structured?.verifyStatus ?? verifyMatch?.[1] ?? "UNKNOWN").toUpperCase();
   const verifyStatus: ParsedApplyResult["verifyStatus"] =
     verifyRaw === "PASS" || verifyRaw === "FAIL" || verifyRaw === "SKIPPED" ? verifyRaw : "UNKNOWN";
+
+  const appliedFiles: string[] = Array.isArray(structured?.appliedFiles)
+    ? structured.appliedFiles.map((x) => String(x))
+    : Array.from(rawText.matchAll(/^-\s+([^\s(]+)\s+\(/gm)).map((m) => m[1]);
 
   const appliedMatch = rawText.match(/AppliedCount\s*:\s*(\d+)/i);
   const appliedCount =
@@ -138,9 +151,7 @@ export function parseApplyResult(result: unknown): ParsedApplyResult {
       ? Number(appliedMatch[1])
       : null;
 
-  const needHuman =
-    /ORCHESTRATOR_STATUS\s*:\s*NEED_HUMAN/i.test(rawText) ||
-    String(structured?.parsedStatus ?? "").toUpperCase() === "NEED_HUMAN";
+  const needHuman = parsedStatus === "NEED_HUMAN";
 
   let haltReason: string | undefined;
   if (isError) haltReason = "APPLY_TOOL_ERROR";
@@ -150,12 +161,74 @@ export function parseApplyResult(result: unknown): ParsedApplyResult {
   return {
     rawText,
     isError,
+    parsedStatus,
     verifyStatus,
     appliedCount,
+    appliedFiles,
     needHuman,
     shouldHalt: Boolean(haltReason),
     haltReason,
   };
+}
+
+export function formatRunnerHandout(opts: {
+  turn: number;
+  timestamp?: string;
+  applyResult: ParsedApplyResult;
+  verifyCmd?: string;
+}): string {
+  const ts = opts.timestamp ?? new Date().toISOString();
+  const r = opts.applyResult;
+  const filesList =
+    r.appliedFiles.length > 0
+      ? r.appliedFiles.map((f) => `- \`${f}\``).join("\n")
+      : "- None";
+  const excerpt = redactSecrets(r.rawText).split(/\r?\n/).slice(0, 12).join("\n");
+
+  return [
+    `# Execution Handout — Headless Runner Turn ${opts.turn}`,
+    "",
+    `- **Timestamp (UTC)**: ${ts}`,
+    `- **Apply Status**: ${r.parsedStatus}`,
+    `- **Tool Error**: ${r.isError ? "yes" : "no"}`,
+    `- **Applied Count**: ${r.appliedCount ?? r.appliedFiles.length}`,
+    `- **Verify Command**: ${opts.verifyCmd ? `\`${opts.verifyCmd}\`` : "none"}`,
+    `- **Verify Status**: ${r.verifyStatus}`,
+    "",
+    "## Files Created / Modified",
+    filesList,
+    "",
+    "## Apply Output Excerpt",
+    "```text",
+    excerpt,
+    "```",
+    "",
+  ].join("\n");
+}
+
+export function writeRunnerHandout(
+  workspace: string,
+  opts: {
+    turn: number;
+    timestamp?: string;
+    applyResult: ParsedApplyResult;
+    verifyCmd?: string;
+  }
+): string {
+  const orchDir = ensureOrchestratorWorkspace(workspace);
+  const content = formatRunnerHandout(opts);
+  const handoutPath = path.join(orchDir, "HANDOUT.md");
+  fs.writeFileSync(handoutPath, content, "utf8");
+
+  const rootHandout = path.join(workspace, "handout.md");
+  if (fs.existsSync(rootHandout)) {
+    fs.writeFileSync(rootHandout, content, "utf8");
+  }
+
+  const stamp = (opts.timestamp ?? new Date().toISOString()).replace(/[:.]/g, "-");
+  const historyPath = path.join(orchDir, "history", `${stamp}-runner-turn-${opts.turn}-HANDOUT.md`);
+  fs.writeFileSync(historyPath, content, "utf8");
+  return handoutPath;
 }
 
 function resolveBridgePath(workspace: string): string | null {
@@ -229,6 +302,148 @@ function pickArgs(schemaProps: Record<string, unknown> | undefined, values: Reco
     if (v !== undefined && k in schemaProps) out[k] = v;
   }
   return out;
+}
+
+export interface McpClientLike {
+  callTool(
+    params: { name: string; arguments?: Record<string, unknown> },
+    resultSchema?: unknown,
+    options?: {
+      timeout?: number;
+      resetTimeoutOnProgress?: boolean;
+      onprogress?: (p: { message?: string; progress?: number }) => void;
+    }
+  ): Promise<unknown>;
+}
+
+export async function runHeadlessLoop(
+  cfg: RunnerConfig,
+  client: McpClientLike,
+  schemaMap: Map<string, unknown>,
+  hooks?: {
+    log?: (msg: string) => void;
+    persistState?: (patch: Partial<RunnerState>) => void;
+  }
+): Promise<number> {
+  const logFn = hooks?.log ?? ((msg: string) => console.log(`[runner] ${msg}`));
+  const persistFn = hooks?.persistState ?? (() => {});
+
+  const turnLimit = cfg.maxTurns === "unlimited" ? Number.POSITIVE_INFINITY : cfg.maxTurns;
+  for (let turn = 1; turn <= turnLimit; turn++) {
+    if (checkAndClearStopFlag(cfg.workspace)) {
+      logFn("Stop flag detected (.orchestrator/runner.stop); exiting.");
+      persistFn({ status: "stopped", turn, phase: "stopped", stopReason: "runner.stop" });
+      return 0;
+    }
+
+    persistFn({ status: "running", turn, phase: "think" });
+    logFn(`Turn ${turn}: consulting ${cfg.thinkModel}...`);
+
+    const thinkNote = turn === 1
+      ? cfg.goal ?? "Review .orchestrator/MEMORY.md and .orchestrator/HANDOUT.md and determine the next task."
+      : "Review the latest .orchestrator/HANDOUT.md and continue execution or finalize if complete.";
+
+    const thinkArgs = pickArgs(schemaMap.get("consult_brain"), {
+      note: thinkNote,
+      prompt: thinkNote,
+      goal: thinkNote,
+      model: cfg.thinkModel,
+      turn,
+      maxTurns: cfg.maxTurns === "unlimited" ? undefined : cfg.maxTurns,
+      workspaceRoot: cfg.workspace,
+      workspace: cfg.workspace,
+    });
+
+    const thinkRes = await client.callTool(
+      { name: "consult_brain", arguments: thinkArgs },
+      undefined,
+      {
+        timeout: CALL_TIMEOUT_MS,
+        resetTimeoutOnProgress: true,
+        onprogress: (p) => logFn(`Turn ${turn} [think]: ${p.message ?? `progress ${p.progress ?? ""}`}`),
+      }
+    );
+
+    const parsed = parseConsultResult(thinkRes);
+    logFn(`Turn ${turn} [think] status=${parsed.status} shouldStop=${parsed.shouldStop} reason=${parsed.stopReason}`);
+    persistFn({ lastOrchestratorStatus: parsed.status, stopReason: parsed.stopReason });
+
+    if (parsed.shouldStop) {
+      const exitCode = parsed.status === "DONE" ? 0 : parsed.status === "NEED_HUMAN" ? 2 : 1;
+      persistFn({
+        status: parsed.status === "DONE" ? "done" : parsed.status === "NEED_HUMAN" ? "need_human" : "error",
+        phase: "halted",
+      });
+      return exitCode;
+    }
+
+    if (checkAndClearStopFlag(cfg.workspace)) {
+      logFn("Stop flag detected before apply phase; exiting.");
+      persistFn({ status: "stopped", turn, phase: "stopped", stopReason: "runner.stop" });
+      return 0;
+    }
+
+    persistFn({ phase: "code-apply" });
+    logFn(`Turn ${turn}: running consult_brain_apply (${cfg.codeModel})...`);
+    const applyInstruction = [
+      `Execute Turn ${turn} based on .orchestrator/NEXT_TASK.md and .orchestrator/HANDOUT.md.`,
+      cfg.goal && turn === 1 ? `Goal: ${cfg.goal}` : undefined,
+      "Prefer surgical ===PATCH:=== blocks for existing files and ===FILE:=== for new files.",
+    ].filter(Boolean).join("\n");
+
+    const contextFiles = filterExistingContextFiles(cfg.workspace, [
+      ".orchestrator/NEXT_TASK.md",
+      ".orchestrator/HANDOUT.md",
+    ]);
+
+    const applyArgs = pickArgs(schemaMap.get("consult_brain_apply"), {
+      instruction: applyInstruction,
+      note: applyInstruction,
+      prompt: applyInstruction,
+      model: cfg.codeModel,
+      workspaceRoot: cfg.workspace,
+      workspace: cfg.workspace,
+      contextFiles,
+      verifyCmd: cfg.verifyCmd,
+      maxRepairAttempts: cfg.maxRepair,
+    });
+
+    const applyRes = await client.callTool(
+      { name: "consult_brain_apply", arguments: applyArgs },
+      undefined,
+      {
+        timeout: CALL_TIMEOUT_MS,
+        resetTimeoutOnProgress: true,
+        onprogress: (p) => logFn(`Turn ${turn} [apply]: ${p.message ?? `progress ${p.progress ?? ""}`}`),
+      }
+    );
+
+    const applyParsed = parseApplyResult(applyRes);
+    writeRunnerHandout(cfg.workspace, {
+      turn,
+      applyResult: applyParsed,
+      verifyCmd: cfg.verifyCmd,
+    });
+    logFn(
+      `Turn ${turn} [apply] summary: status=${applyParsed.parsedStatus} applied=${applyParsed.appliedCount ?? "unknown"} verify=${applyParsed.verifyStatus} isError=${applyParsed.isError} needHuman=${applyParsed.needHuman}`
+    );
+    if (applyParsed.shouldHalt) {
+      const firstLine = applyParsed.rawText.split(/\r?\n/)[0] ?? applyParsed.haltReason ?? "apply failed";
+      logFn(`Halting loop after Turn ${turn} [apply] (${applyParsed.haltReason}): ${firstLine}`);
+      persistFn({
+        status: applyParsed.needHuman ? "need_human" : "error",
+        phase: "apply-halted",
+        lastOrchestratorStatus: applyParsed.needHuman ? "NEED_HUMAN" : undefined,
+        stopReason: applyParsed.haltReason,
+        lastError: applyParsed.needHuman ? undefined : redactSecrets(firstLine),
+      });
+      return applyParsed.needHuman ? 2 : 1;
+    }
+  }
+
+  logFn(`Reached maxTurns (${cfg.maxTurns}); stopping.`);
+  persistFn({ status: "stopped", phase: "max-turns", stopReason: "MAX_TURNS_REACHED" });
+  return 0;
 }
 
 async function main() {
@@ -331,122 +546,9 @@ async function main() {
     });
     log(`Brain status ready: ${extractTextContent(statusRes).split(/\r?\n/)[0] ?? "ok"}`);
 
-    const turnLimit = cfg.maxTurns === "unlimited" ? Number.POSITIVE_INFINITY : cfg.maxTurns;
-    for (let turn = 1; turn <= turnLimit; turn++) {
-      if (checkAndClearStopFlag(cfg.workspace)) {
-        log("Stop flag detected (.orchestrator/runner.stop); exiting.");
-        persistState({ status: "stopped", turn, phase: "stopped", stopReason: "runner.stop" });
-        await client.close();
-        process.exit(0);
-      }
-
-      persistState({ status: "running", turn, phase: "think" });
-      log(`Turn ${turn}: consulting ${cfg.thinkModel}...`);
-
-      const thinkNote = turn === 1
-        ? cfg.goal ?? "Review .orchestrator/MEMORY.md and .orchestrator/HANDOUT.md and determine the next task."
-        : "Review the latest .orchestrator/HANDOUT.md and continue execution or finalize if complete.";
-
-      const thinkArgs = pickArgs(schemaMap.get("consult_brain"), {
-        note: thinkNote,
-        prompt: thinkNote,
-        goal: thinkNote,
-        model: cfg.thinkModel,
-        turn,
-        maxTurns: cfg.maxTurns === "unlimited" ? undefined : cfg.maxTurns,
-        workspaceRoot: cfg.workspace,
-        workspace: cfg.workspace,
-      });
-
-      const thinkRes = await client.callTool(
-        { name: "consult_brain", arguments: thinkArgs },
-        undefined,
-        {
-          timeout: CALL_TIMEOUT_MS,
-          resetTimeoutOnProgress: true,
-          onprogress: (p) => log(`Turn ${turn} [think]: ${p.message ?? `progress ${p.progress ?? ""}`}`),
-        }
-      );
-
-      const parsed = parseConsultResult(thinkRes);
-      log(`Turn ${turn} [think] status=${parsed.status} shouldStop=${parsed.shouldStop} reason=${parsed.stopReason}`);
-      persistState({ lastOrchestratorStatus: parsed.status, stopReason: parsed.stopReason });
-
-      if (parsed.shouldStop) {
-        const exitCode = parsed.status === "DONE" ? 0 : parsed.status === "NEED_HUMAN" ? 2 : 1;
-        persistState({
-          status: parsed.status === "DONE" ? "done" : parsed.status === "NEED_HUMAN" ? "need_human" : "error",
-          phase: "halted",
-        });
-        await client.close();
-        process.exit(exitCode);
-      }
-
-      if (checkAndClearStopFlag(cfg.workspace)) {
-        log("Stop flag detected before apply phase; exiting.");
-        persistState({ status: "stopped", turn, phase: "stopped", stopReason: "runner.stop" });
-        await client.close();
-        process.exit(0);
-      }
-
-      persistState({ phase: "code-apply" });
-      log(`Turn ${turn}: running consult_brain_apply (${cfg.codeModel})...`);
-      const applyInstruction = [
-        `Execute Turn ${turn} based on .orchestrator/NEXT_TASK.md and .orchestrator/HANDOUT.md.`,
-        cfg.goal && turn === 1 ? `Goal: ${cfg.goal}` : undefined,
-        "Prefer surgical ===PATCH:=== blocks for existing files and ===FILE:=== for new files.",
-      ].filter(Boolean).join("\n");
-
-      const contextFiles = filterExistingContextFiles(cfg.workspace, [
-        ".orchestrator/NEXT_TASK.md",
-        ".orchestrator/HANDOUT.md",
-      ]);
-
-      const applyArgs = pickArgs(schemaMap.get("consult_brain_apply"), {
-        instruction: applyInstruction,
-        note: applyInstruction,
-        prompt: applyInstruction,
-        model: cfg.codeModel,
-        workspaceRoot: cfg.workspace,
-        workspace: cfg.workspace,
-        contextFiles,
-        verifyCmd: cfg.verifyCmd,
-        maxRepairAttempts: cfg.maxRepair,
-      });
-
-      const applyRes = await client.callTool(
-        { name: "consult_brain_apply", arguments: applyArgs },
-        undefined,
-        {
-          timeout: CALL_TIMEOUT_MS,
-          resetTimeoutOnProgress: true,
-          onprogress: (p) => log(`Turn ${turn} [apply]: ${p.message ?? `progress ${p.progress ?? ""}`}`),
-        }
-      );
-
-      const applyParsed = parseApplyResult(applyRes);
-      log(
-        `Turn ${turn} [apply] summary: applied=${applyParsed.appliedCount ?? "unknown"} verify=${applyParsed.verifyStatus} isError=${applyParsed.isError} needHuman=${applyParsed.needHuman}`
-      );
-      if (applyParsed.shouldHalt) {
-        const firstLine = applyParsed.rawText.split(/\r?\n/)[0] ?? applyParsed.haltReason ?? "apply failed";
-        log(`Halting loop after Turn ${turn} [apply] (${applyParsed.haltReason}): ${firstLine}`);
-        persistState({
-          status: applyParsed.needHuman ? "need_human" : "error",
-          phase: "apply-halted",
-          lastOrchestratorStatus: applyParsed.needHuman ? "NEED_HUMAN" : undefined,
-          stopReason: applyParsed.haltReason,
-          lastError: applyParsed.needHuman ? undefined : redactSecrets(firstLine),
-        });
-        await client.close();
-        process.exit(1);
-      }
-    }
-
-    log(`Reached maxTurns (${cfg.maxTurns}); stopping.`);
-    persistState({ status: "stopped", phase: "max-turns", stopReason: "MAX_TURNS_REACHED" });
+    const exitCode = await runHeadlessLoop(cfg, client, schemaMap, { log, persistState });
     await client.close();
-    process.exit(0);
+    process.exit(exitCode);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     log(`Fatal error: ${message}`);

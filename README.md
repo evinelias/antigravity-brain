@@ -74,7 +74,7 @@ The headless runner maintains file-backed memory in `.orchestrator/` (`MEMORY.md
      ```
    - **Universal (Bun — Windows, Linux, or macOS)**:
      ```bash
-     bun run setup   # Full cross-platform setup
+     bun run setup   # Full cross-platform setup (add -- --allow-unverified only to bypass missing checksums)
      bun run start   # Start control panel & stack
      bun run status  # Check live service & routing status
      bun run stop    # Cleanly stop all services
