@@ -48,7 +48,8 @@ describe("Phase 23: NEED_HUMAN & Status parsing", () => {
     });
     expect(statusDone.parsedStatus).toBe("DONE");
     expect(statusDone.needHuman).toBe(false);
-    expect(statusDone.shouldHalt).toBe(false);
+    expect(statusDone.shouldHalt).toBe(true);
+    expect(statusDone.haltReason).toBe("status_done");
 
     const statusContinue = parseApplyResult({
       content: [{ type: "text", text: "Status: CONTINUE\nAppliedCount: 1\nVerifyStatus: PASS" }],
@@ -354,5 +355,118 @@ describe("Phase 24: fail-safe status, shouldStop, and unverified verifyCmd handl
     const exitCode = await runHeadlessLoop(cfg, mockClient, new Map(), { log: () => {} });
     expect(exitCode).toBe(1);
     expect(thinkCalls).toBe(1);
+  });
+});
+
+describe("Phase 25: text-only DONE halting & max_turns_reached stopped state", () => {
+  test("halts cleanly with status done on text-only Status: DONE", async () => {
+    const ws = makeTempDir("runner-text-done");
+    fs.mkdirSync(path.join(ws, ".orchestrator"), { recursive: true });
+    fs.writeFileSync(path.join(ws, ".orchestrator", "MEMORY.md"), "# Memory\n", "utf8");
+    fs.writeFileSync(path.join(ws, ".orchestrator", "NEXT_TASK.md"), "# Task 1\n", "utf8");
+    fs.writeFileSync(path.join(ws, ".orchestrator", "HANDOUT.md"), "# Initial Handout\n", "utf8");
+
+    const parsed = parseApplyResult({
+      content: [{ type: "text", text: "Model: brain-code\nStatus: DONE\nAppliedCount: 1\nVerifyStatus: PASS" }],
+    });
+    expect(parsed.parsedStatus).toBe("DONE");
+    expect(parsed.shouldHalt).toBe(true);
+    expect(parsed.haltReason).toBe("status_done");
+
+    const states: Array<{ status?: string; stopReason?: string }> = [];
+    let thinkCalls = 0;
+    const mockClient: McpClientLike = {
+      async callTool({ name }) {
+        if (name === "consult_brain") {
+          thinkCalls += 1;
+          return { content: [{ type: "text", text: "ORCHESTRATOR_STATUS: CONTINUE\nShouldStop: false" }] };
+        }
+        if (name === "consult_brain_apply") {
+          return {
+            content: [{ type: "text", text: "Model: brain-code\nStatus: DONE\nAppliedCount: 1\nVerifyStatus: PASS" }],
+          };
+        }
+        throw new Error(`Unexpected tool: ${name}`);
+      },
+    };
+
+    const cfg = parseRunnerArgs(["--workspace", ws, "--verify", "bun run test", "--max-turns", "5"]);
+    const exitCode = await runHeadlessLoop(cfg, mockClient, new Map(), {
+      log: () => {},
+      persistState: (p) => states.push({ status: p.status, stopReason: p.stopReason }),
+    });
+    expect(exitCode).toBe(0);
+    expect(thinkCalls).toBe(1);
+    expect(states[states.length - 1]?.status).toBe("done");
+  });
+
+  test("persists status stopped (not error) when max_turns_reached is returned", async () => {
+    const ws = makeTempDir("runner-max-turns-stopped");
+    fs.mkdirSync(path.join(ws, ".orchestrator"), { recursive: true });
+    fs.writeFileSync(path.join(ws, ".orchestrator", "MEMORY.md"), "# Memory\n", "utf8");
+    fs.writeFileSync(path.join(ws, ".orchestrator", "NEXT_TASK.md"), "# Task 1\n", "utf8");
+    fs.writeFileSync(path.join(ws, ".orchestrator", "HANDOUT.md"), "# Initial Handout\n", "utf8");
+
+    const states: Array<{ status?: string; stopReason?: string }> = [];
+    const mockClient: McpClientLike = {
+      async callTool({ name }) {
+        if (name === "consult_brain") {
+          return { content: [{ type: "text", text: "ORCHESTRATOR_STATUS: CONTINUE\nShouldStop: false" }] };
+        }
+        if (name === "consult_brain_apply") {
+          return {
+            content: [{ type: "text", text: "Status: CONTINUE\nAppliedCount: 1\nVerifyStatus: PASS" }],
+            structuredContent: {
+              parsedStatus: "CONTINUE",
+              shouldStop: true,
+              stopReason: "max_turns_reached",
+              appliedCount: 1,
+              verifyStatus: "PASS",
+              verifyPassed: true,
+            },
+          };
+        }
+        throw new Error(`Unexpected tool: ${name}`);
+      },
+    };
+
+    const cfg = parseRunnerArgs(["--workspace", ws, "--max-turns", "5"]);
+    const exitCode = await runHeadlessLoop(cfg, mockClient, new Map(), {
+      log: () => {},
+      persistState: (p) => states.push({ status: p.status, stopReason: p.stopReason }),
+    });
+    expect(exitCode).toBe(1);
+    expect(states[states.length - 1]).toEqual({ status: "stopped", stopReason: "max_turns_reached" });
+  });
+
+  test("Status: DONE with failed or unknown verifyCmd still fails closed as error", async () => {
+    const ws = makeTempDir("runner-done-fail-verify");
+    fs.mkdirSync(path.join(ws, ".orchestrator"), { recursive: true });
+    fs.writeFileSync(path.join(ws, ".orchestrator", "MEMORY.md"), "# Memory\n", "utf8");
+    fs.writeFileSync(path.join(ws, ".orchestrator", "NEXT_TASK.md"), "# Task 1\n", "utf8");
+    fs.writeFileSync(path.join(ws, ".orchestrator", "HANDOUT.md"), "# Initial Handout\n", "utf8");
+
+    const states: Array<{ status?: string; stopReason?: string }> = [];
+    const mockClient: McpClientLike = {
+      async callTool({ name }) {
+        if (name === "consult_brain") {
+          return { content: [{ type: "text", text: "ORCHESTRATOR_STATUS: CONTINUE\nShouldStop: false" }] };
+        }
+        if (name === "consult_brain_apply") {
+          return {
+            content: [{ type: "text", text: "Status: DONE\nAppliedCount: 1\nVerifyStatus: FAIL" }],
+          };
+        }
+        throw new Error(`Unexpected tool: ${name}`);
+      },
+    };
+
+    const cfg = parseRunnerArgs(["--workspace", ws, "--verify", "bun run test", "--max-turns", "5"]);
+    const exitCode = await runHeadlessLoop(cfg, mockClient, new Map(), {
+      log: () => {},
+      persistState: (p) => states.push({ status: p.status, stopReason: p.stopReason }),
+    });
+    expect(exitCode).toBe(1);
+    expect(states[states.length - 1]).toEqual({ status: "error", stopReason: "VERIFY_FAILED" });
   });
 });

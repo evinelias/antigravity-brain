@@ -178,7 +178,8 @@ export function parseApplyResult(
   else if (unverifiedWithVerifyCmd) haltReason = `VERIFY_${verifyStatus}_WITH_VERIFY_CMD`;
   else if (needHuman) haltReason = "NEED_HUMAN";
   else if (parsedStatus === "INVALID_OR_MISSING") haltReason = structuredStopReason ?? "INVALID_OR_MISSING_STATUS";
-  else if (structuredShouldStop) haltReason = structuredStopReason ?? (parsedStatus === "DONE" ? "status_done" : "STRUCTURED_SHOULD_STOP");
+  else if (parsedStatus === "DONE") haltReason = structuredStopReason ?? "status_done";
+  else if (structuredShouldStop) haltReason = structuredStopReason ?? "STRUCTURED_SHOULD_STOP";
 
   const shouldHalt = Boolean(haltReason);
   const shouldStop = shouldHalt || structuredShouldStop;
@@ -462,13 +463,21 @@ export async function runHeadlessLoop(
         !applyParsed.isError &&
         applyParsed.verifyStatus !== "FAIL" &&
         !(Boolean(cfg.verifyCmd) && (applyParsed.appliedCount ?? applyParsed.appliedFiles.length) > 0 && applyParsed.verifyStatus !== "PASS");
+      const isIntentionalStop =
+        !isCleanDone &&
+        !applyParsed.needHuman &&
+        !applyParsed.isError &&
+        applyParsed.verifyStatus !== "FAIL" &&
+        applyParsed.parsedStatus !== "INVALID_OR_MISSING" &&
+        !(Boolean(cfg.verifyCmd) && (applyParsed.appliedCount ?? applyParsed.appliedFiles.length) > 0 && applyParsed.verifyStatus !== "PASS") &&
+        (applyParsed.haltReason === "max_turns_reached" || applyParsed.stopReason === "max_turns_reached");
       logFn(`Halting loop after Turn ${turn} [apply] (${applyParsed.haltReason}): ${firstLine}`);
       persistFn({
-        status: isCleanDone ? "done" : applyParsed.needHuman ? "need_human" : "error",
+        status: isCleanDone ? "done" : applyParsed.needHuman ? "need_human" : isIntentionalStop ? "stopped" : "error",
         phase: "apply-halted",
         lastOrchestratorStatus: applyParsed.parsedStatus,
         stopReason: applyParsed.haltReason,
-        lastError: isCleanDone || applyParsed.needHuman ? undefined : redactSecrets(firstLine),
+        lastError: isCleanDone || applyParsed.needHuman || isIntentionalStop ? undefined : redactSecrets(firstLine),
       });
       return isCleanDone ? 0 : applyParsed.needHuman ? 2 : 1;
     }
