@@ -1411,30 +1411,10 @@ function startChatgptCallbackServer(opts: {
             cbErr instanceof Error ? cbErr.message : String(cbErr),
           );
         }
-        const browser = findWindowsBrowser();
-        if (browser) {
-          const profileDir = path.join(TMP_RUNTIME, "chatgpt-login-profile");
-          mkdirSync(profileDir, { recursive: true });
-          Bun.spawn(
-            [
-              browser,
-              `--user-data-dir=${profileDir}`,
-              "--no-first-run",
-              "--no-default-browser-check",
-              "--new-window",
-              authData.authUrl,
-            ],
-            { cwd: WORKSPACE_ROOT, stdout: "ignore", stderr: "ignore" }
-          );
-        } else {
-          openUrl(authData.authUrl);
-        }
         return Response.json({
           ok: true,
           authUrl: authData.authUrl,
-          message: browser
-            ? "Isolated browser window opened for ChatGPT OAuth. Complete sign-in, then click 'Sync brain-review'."
-            : "Opened ChatGPT OAuth in your browser. Complete sign-in, then click 'Sync brain-review'.",
+          message: "ChatGPT OAuth tab opened. Complete sign-in and this dashboard will sync automatically.",
         });
       } catch (err) {
         return Response.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, { status: 500 });

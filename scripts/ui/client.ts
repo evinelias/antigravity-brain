@@ -309,7 +309,23 @@ export function renderUiClientScript(defaultSettingsJson: string): string {
       var msg = (r.data && (r.data.message || r.data.error || r.data.output)) || r.text || ('HTTP ' + r.status);
       if (box) box.textContent = typeof msg === 'string' ? msg : JSON.stringify(msg, null, 2);
       if (isChatgptOpen && r.ok) {
-        toast('ChatGPT OAuth opened — complete sign-in in the browser window');
+        if (r.data && r.data.authUrl) {
+          window.open(r.data.authUrl, '_blank', 'noopener');
+          if (box) {
+            box.textContent = '';
+            var txt = document.createTextNode('Complete sign-in in the opened tab (or click: ');
+            var link = document.createElement('a');
+            link.href = r.data.authUrl;
+            link.target = '_blank';
+            link.rel = 'noopener noreferrer';
+            link.textContent = 'Open ChatGPT OAuth';
+            link.style.color = '#58a6ff';
+            box.appendChild(txt);
+            box.appendChild(link);
+            box.appendChild(document.createTextNode(')'));
+          }
+        }
+        toast('ChatGPT OAuth opened — complete sign-in in the browser tab');
         startChatgptConnectPoll();
       } else {
         toast(label + (r.ok ? ' succeeded' : ' failed'), !r.ok);
