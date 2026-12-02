@@ -745,6 +745,160 @@ export function computeComboRoutingState(
   };
 }
 
+export interface GeminiWebQuotaSummary {
+  available: boolean;
+  rpm: number;
+  limitRpm: number | null;
+  rpmPct: number | null;
+  rph: number;
+  limitRph: number | null;
+  rphPct: number | null;
+  inflight: number;
+  limitConcurrent: number | null;
+  inflightPct: number | null;
+  totalRequests: number;
+  successRate: number | null;
+  avgMs: number | null;
+  cookieCount: number;
+  modelCount: number;
+}
+
+export interface CodexQuotaSummary {
+  connected: boolean;
+  isActive: boolean;
+  testStatus: string | null;
+  name: string | null;
+  requests: number;
+  promptTokens: number;
+  completionTokens: number;
+  cachedInputTokens: number;
+  totalTokens: number;
+  cacheHitPct: number | null;
+  costUsd: number;
+  reviewRequests: number;
+  reviewCostUsd: number;
+}
+
+export interface ProviderQuotasSummary {
+  geminiWeb: GeminiWebQuotaSummary;
+  codex: CodexQuotaSummary;
+}
+
+function safeNonNegNum(val: unknown): number {
+  return typeof val === "number" && Number.isFinite(val) && val >= 0 ? val : 0;
+}
+
+function computePct(value: number, limit: number | null): number | null {
+  if (limit === null || !Number.isFinite(limit) || limit <= 0) return null;
+  return Math.min(100, Math.max(0, Math.round((value / limit) * 1000) / 10));
+}
+
+export function extractProviderQuotas(inputs: {
+  geminiOnline: boolean;
+  geminiTelemetry?: unknown;
+  geminiCookieCount?: number;
+  geminiModelCount?: number;
+  codexConnection?: { isActive?: boolean; testStatus?: string | null; name?: string | null } | null;
+  usageByProvider?: Record<
+    string,
+    {
+      requests?: number;
+      promptTokens?: number;
+      completionTokens?: number;
+      cachedInputTokens?: number;
+      cost?: number;
+    }
+  > | null;
+}): ProviderQuotasSummary {
+  const gwTel =
+    inputs.geminiTelemetry && typeof inputs.geminiTelemetry === "object"
+      ? (inputs.geminiTelemetry as {
+          stats?: { totalRequests?: number; successRate?: number; avgMs?: number } | null;
+          rateLimit?: {
+            inflight?: number;
+            limitConcurrent?: number;
+            rpm?: number;
+            limitRpm?: number;
+            rph?: number;
+            limitRph?: number;
+          } | null;
+        })
+      : null;
+
+  const rl = gwTel?.rateLimit ?? null;
+  const st = gwTel?.stats ?? null;
+  const rpm = safeNonNegNum(rl?.rpm);
+  const limitRpm = rl && typeof rl.limitRpm === "number" && rl.limitRpm > 0 ? rl.limitRpm : null;
+  const rph = safeNonNegNum(rl?.rph);
+  const limitRph = rl && typeof rl.limitRph === "number" && rl.limitRph > 0 ? rl.limitRph : null;
+  const inflight = safeNonNegNum(rl?.inflight);
+  const limitConcurrent =
+    rl && typeof rl.limitConcurrent === "number" && rl.limitConcurrent > 0 ? rl.limitConcurrent : null;
+  const totalRequests = safeNonNegNum(st?.totalRequests);
+  let successRate: number | null = null;
+  if (st && typeof st.successRate === "number" && Number.isFinite(st.successRate) && st.successRate >= 0) {
+    const pct = st.successRate <= 1 ? st.successRate * 100 : st.successRate;
+    successRate = Math.min(100, Math.max(0, Math.round(pct * 10) / 10));
+  }
+  const avgMs =
+    st && typeof st.avgMs === "number" && Number.isFinite(st.avgMs) && st.avgMs >= 0
+      ? Math.round(st.avgMs)
+      : null;
+
+  const codexStats = inputs.usageByProvider?.codex;
+  const reviewStats = inputs.usageByProvider?.["brain-review"];
+  const requests = safeNonNegNum(codexStats?.requests);
+  const promptTokens = safeNonNegNum(codexStats?.promptTokens);
+  const completionTokens = safeNonNegNum(codexStats?.completionTokens);
+  const cachedInputTokens = safeNonNegNum(codexStats?.cachedInputTokens);
+  const totalTokens = promptTokens + completionTokens;
+  const cacheHitPct =
+    promptTokens > 0
+      ? Math.min(100, Math.max(0, Math.round((cachedInputTokens / promptTokens) * 1000) / 10))
+      : null;
+  const costUsd = safeNonNegNum(codexStats?.cost);
+  const reviewRequests = safeNonNegNum(reviewStats?.requests);
+  const reviewCostUsd = safeNonNegNum(reviewStats?.cost);
+
+  const conn = inputs.codexConnection ?? null;
+  const connected = Boolean(conn);
+
+  return {
+    geminiWeb: {
+      available: Boolean(inputs.geminiOnline),
+      rpm,
+      limitRpm,
+      rpmPct: computePct(rpm, limitRpm),
+      rph,
+      limitRph,
+      rphPct: computePct(rph, limitRph),
+      inflight,
+      limitConcurrent,
+      inflightPct: computePct(inflight, limitConcurrent),
+      totalRequests,
+      successRate,
+      avgMs,
+      cookieCount: safeNonNegNum(inputs.geminiCookieCount),
+      modelCount: safeNonNegNum(inputs.geminiModelCount),
+    },
+    codex: {
+      connected,
+      isActive: connected ? conn?.isActive !== false : false,
+      testStatus: conn?.testStatus ?? null,
+      name: conn?.name ?? null,
+      requests,
+      promptTokens,
+      completionTokens,
+      cachedInputTokens,
+      totalTokens,
+      cacheHitPct,
+      costUsd,
+      reviewRequests,
+      reviewCostUsd,
+    },
+  };
+}
+
 const STATUS_CACHE_TTL_MS = 4000;
 let statusCache: { data: Record<string, unknown>; expiresAt: number } | null = null;
 let statusInFlight: Promise<Record<string, unknown>> | null = null;
@@ -842,13 +996,21 @@ async function buildStatusPayload(): Promise<Record<string, unknown>> {
       const provMap = new Map<string, string>();
       let chatgptConnected = false;
       let chatgptConnectionName = "";
+      let codexConnection: { isActive?: boolean; testStatus?: string | null; name?: string | null } | null = null;
       if (pRes.status === "fulfilled" && pRes.value.ok) {
-        const pJson = (await pRes.value.json()) as { connections?: Array<{ id?: string; provider?: string; name?: string; isActive?: boolean }> };
+        const pJson = (await pRes.value.json()) as {
+          connections?: Array<{ id?: string; provider?: string; name?: string; isActive?: boolean; testStatus?: string }>;
+        };
         for (const c of pJson.connections || []) {
           if (c.provider && c.name) provMap.set(c.provider, c.name);
           if (c.isActive !== false && typeof c.provider === "string" && /^(?:codex|chatgpt)/i.test(c.provider)) {
             chatgptConnected = true;
             chatgptConnectionName = c.name || c.provider;
+            codexConnection = {
+              isActive: c.isActive,
+              testStatus: c.testStatus ?? null,
+              name: c.name || c.provider,
+            };
           }
         }
       }
@@ -884,7 +1046,13 @@ async function buildStatusPayload(): Promise<Record<string, unknown>> {
           : [];
       const hJson =
         hRes.status === "fulfilled" && hRes.value.ok
-          ? ((await hRes.value.json()) as { totalRequests?: number; pending?: number; activeRequests?: number; last10Minutes?: number })
+          ? ((await hRes.value.json()) as {
+              totalRequests?: number;
+              pending?: number;
+              activeRequests?: number;
+              last10Minutes?: number;
+              byProvider?: Record<string, { requests?: number; promptTokens?: number; completionTokens?: number; cachedInputTokens?: number; cost?: number }>;
+            })
           : {};
       return {
         brainComboChain: chain,
@@ -895,6 +1063,8 @@ async function buildStatusPayload(): Promise<Record<string, unknown>> {
         availableReviewModels,
         chatgptConnected,
         chatgptConnectionName,
+        codexConnection,
+        usageByProvider: hJson.byProvider ?? null,
         totalRequests: hJson.totalRequests ?? 0,
         activeRequests: hJson.activeRequests ?? 0,
         pending: hJson.pending ?? 0,
@@ -992,6 +1162,21 @@ async function buildStatusPayload(): Promise<Record<string, unknown>> {
           routingState: "UNAVAILABLE" as const,
         };
 
+  const quotas = extractProviderQuotas({
+    geminiOnline: gemOnline,
+    geminiTelemetry: gemBundle.telemetry,
+    geminiCookieCount: gemBundle.cookieCount,
+    geminiModelCount: gemBundle.models.length,
+    codexConnection:
+      rawOmni && typeof rawOmni === "object"
+        ? ((rawOmni as { codexConnection?: { isActive?: boolean; testStatus?: string | null; name?: string | null } | null }).codexConnection ?? null)
+        : null,
+    usageByProvider:
+      rawOmni && typeof rawOmni === "object"
+        ? ((rawOmni as { usageByProvider?: Record<string, { requests?: number; promptTokens?: number; completionTokens?: number; cachedInputTokens?: number; cost?: number }> | null }).usageByProvider ?? null)
+        : null,
+  });
+
   return {
     omniroute: { online: omniOnline, port: OMNIROUTE_PORT },
     geminiWeb: {
@@ -1004,6 +1189,7 @@ async function buildStatusPayload(): Promise<Record<string, unknown>> {
     settings,
     enabledProviders,
     brainReview,
+    quotas,
     mcpBridgeReady: existsSync(MCP_BRIDGE_PATH),
     brainComboModels: lastComboModels,
     lastSyncMessage,
