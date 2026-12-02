@@ -255,7 +255,7 @@ function inspectAndCheck(
   const currentCommit = shortShaRes.ok ? shortShaRes.stdout : "";
   const currentFullSha = fullShaRes.ok ? fullShaRes.stdout : "";
 
-  const statusRes = runGit(["status", "--porcelain"], repoRoot, localTimeoutMs);
+  const statusRes = runGit(["status", "--porcelain", "--untracked-files=no"], repoRoot, localTimeoutMs);
   const dirty = !statusRes.ok || statusRes.stdout.length > 0;
 
   if (!branch || branch === "HEAD") {

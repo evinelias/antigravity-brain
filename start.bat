@@ -1,5 +1,5 @@
 @echo off
-setlocal
+setlocal enabledelayedexpansion
 cd /d "%~dp0"
 
 if not exist ".tmp-runtime" mkdir ".tmp-runtime"
@@ -14,7 +14,8 @@ if %errorlevel% equ 0 (
 )
 
 echo Checking for updates on GitHub...
-bun scripts/auto-update.ts --startup
+call bun scripts/auto-update.ts --startup
+if errorlevel 1 echo [auto-update] Warning: update check failed, continuing startup...
 
 echo Starting Antigravity Brain Control Panel on http://127.0.0.1:20129 ...
 start "Antigravity Brain Control Panel" /D "%~dp0" cmd /c "bun run scripts/control-panel.ts"

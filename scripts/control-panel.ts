@@ -1399,11 +1399,18 @@ function startChatgptCallbackServer(opts: {
         if (!authData.authUrl || !authData.codeVerifier) {
           return Response.json({ ok: false, error: "OmniRoute did not return authUrl/codeVerifier." }, { status: 502 });
         }
-        startChatgptCallbackServer({
-          redirectUri,
-          codeVerifier: authData.codeVerifier,
-          expectedState: authData.state,
-        });
+        try {
+          startChatgptCallbackServer({
+            redirectUri,
+            codeVerifier: authData.codeVerifier,
+            expectedState: authData.state,
+          });
+        } catch (cbErr) {
+          console.warn(
+            "[control-panel] ChatGPT OAuth callback listener on 1455 could not bind:",
+            cbErr instanceof Error ? cbErr.message : String(cbErr),
+          );
+        }
         const browser = findWindowsBrowser();
         if (browser) {
           const profileDir = path.join(TMP_RUNTIME, "chatgpt-login-profile");
