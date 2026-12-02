@@ -1,8 +1,10 @@
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { resolveSafeOrchestratorPath } from "./brain-mcp.ts";
+import { evaluateUnanimousDoneGate, extractReviewCommitSha, parseReviewSummary } from "./lib/git-review.ts";
 import { loadBrainSettings, normalizeLimitValue, type BrainSettings, type LimitValue } from "./lib/settings.ts";
 
 export const DEFAULT_MAX_TURNS = 10;
@@ -373,10 +375,11 @@ function checkRunnerReviewGate(workspace: string, requireReview: boolean) {
     return evaluateUnanimousDoneGate("DONE", null, { requireReview: false });
   }
   const reviewPath = path.join(workspace, ".orchestrator", "REVIEW.md");
-  const reviewSummary = fs.existsSync(reviewPath)
-    ? parseReviewSummary(fs.readFileSync(reviewPath, "utf8"))
+  const reviewContent = fs.existsSync(reviewPath) ? fs.readFileSync(reviewPath, "utf8") : "";
+  const reviewSummary = reviewContent
+    ? { ...parseReviewSummary(reviewContent), commitSha: extractReviewCommitSha(reviewContent) }
     : null;
-  let headSha: string | undefined;
+  let headSha = "";
   try {
     const rev = spawnSync("git", ["rev-parse", "--verify", "HEAD^{commit}"], {
       cwd: workspace,

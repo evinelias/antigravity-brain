@@ -1416,9 +1416,10 @@ server.registerTool(
     const parsedStatus = parseOrchestratorStatus(generatedPrompt);
     const reviewSummary = reviewContent ? parseReviewSummary(reviewContent) : null;
     const reviewSha = reviewContent ? extractReviewCommitSha(reviewContent) : null;
-    let headSha: string | undefined;
-    if (includeReview !== false) {
-      const headProc = spawnSync("git", ["rev-parse", "HEAD"], {
+    const requireReview = Boolean(brainSettings.review?.enabled);
+    let headSha = "";
+    if (requireReview) {
+      const headProc = spawnSync("git", ["rev-parse", "--verify", "HEAD^{commit}"], {
         cwd: targetRoot,
         encoding: "utf8",
       });
@@ -1434,7 +1435,7 @@ server.registerTool(
             reviewSummary ? { ...reviewSummary, commitSha: reviewSha } : null,
             {
               expectedCommitSha: headSha,
-              requireReview: includeReview !== false && Boolean(brainSettings.review?.enabled || reviewContent),
+              requireReview,
             }
           );
     const effectiveStatus = gate.effectiveStatus as OrchestratorStatus;

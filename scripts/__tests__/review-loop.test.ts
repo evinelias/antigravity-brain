@@ -303,6 +303,30 @@ describe("Phase 37: REVIEW.md placeholder parser & unanimous DONE gate", () => {
     expect(blockedMismatch.effectiveStatus).toBe("CONTINUE");
     expect(blockedMismatch.doneBlockedByReview).toBe(true);
 
+    const blockedMissingHead = evaluateUnanimousDoneGate(
+      "DONE",
+      { verdict: "APPROVED", p0Count: 0, p1Count: 0, commitSha: sha },
+      { expectedCommitSha: "", requireReview: true }
+    );
+    expect(blockedMissingHead.effectiveStatus).toBe("CONTINUE");
+    expect(blockedMissingHead.doneBlockedByReview).toBe(true);
+
+    const blockedMalformedSha = evaluateUnanimousDoneGate(
+      "DONE",
+      { verdict: "APPROVED", p0Count: 0, p1Count: 0, commitSha: "not-a-sha" },
+      { expectedCommitSha: sha, requireReview: true }
+    );
+    expect(blockedMalformedSha.effectiveStatus).toBe("CONTINUE");
+    expect(blockedMalformedSha.doneBlockedByReview).toBe(true);
+
+    const blockedMissingReviewSha = evaluateUnanimousDoneGate(
+      "DONE",
+      { verdict: "APPROVED", p0Count: 0, p1Count: 0, commitSha: null },
+      { expectedCommitSha: sha, requireReview: true }
+    );
+    expect(blockedMissingReviewSha.effectiveStatus).toBe("CONTINUE");
+    expect(blockedMissingReviewSha.doneBlockedByReview).toBe(true);
+
     expect(evaluateUnanimousDoneGate("CONTINUE", null)).toEqual({
       effectiveStatus: "CONTINUE",
       doneBlockedByReview: false,

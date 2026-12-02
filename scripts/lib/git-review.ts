@@ -320,10 +320,12 @@ export function parseReviewSummary(markdown: string): ParsedReviewSummary {
   };
 }
 
+const HEX_SHA_RE = /^[0-9a-f]{7,40}$/i;
+
 function commitShaMatches(expected: string, actual: string): boolean {
   const exp = expected.trim().toLowerCase();
   const act = actual.trim().toLowerCase();
-  if (!exp || !act) return false;
+  if (!HEX_SHA_RE.test(exp) || !HEX_SHA_RE.test(act)) return false;
   return exp === act || act.startsWith(exp) || exp.startsWith(act);
 }
 
@@ -348,22 +350,29 @@ export function evaluateUnanimousDoneGate(
     };
   }
 
-  const actualCommitSha = reviewSummary.commitSha ?? opts?.reviewCommitSha ?? null;
-  if (opts?.expectedCommitSha) {
-    if (!actualCommitSha) {
-      return {
-        effectiveStatus: "CONTINUE",
-        doneBlockedByReview: true,
-        reason: `Review summary is missing commit SHA (expected ${opts.expectedCommitSha.slice(0, 7)}).`,
-      };
-    }
-    if (!commitShaMatches(opts.expectedCommitSha, actualCommitSha)) {
-      return {
-        effectiveStatus: "CONTINUE",
-        doneBlockedByReview: true,
-        reason: `Review commit SHA (${actualCommitSha.slice(0, 7)}) does not match expected commit (${opts.expectedCommitSha.slice(0, 7)}).`,
-      };
-    }
+  const expectedSha = opts?.expectedCommitSha?.trim() ?? "";
+  if (!HEX_SHA_RE.test(expectedSha)) {
+    return {
+      effectiveStatus: "CONTINUE",
+      doneBlockedByReview: true,
+      reason: "Current repository HEAD commit SHA could not be determined.",
+    };
+  }
+
+  const actualCommitSha = (reviewSummary.commitSha ?? opts?.reviewCommitSha ?? "").trim();
+  if (!actualCommitSha) {
+    return {
+      effectiveStatus: "CONTINUE",
+      doneBlockedByReview: true,
+      reason: `Review summary is missing commit SHA (expected ${expectedSha.slice(0, 7)}).`,
+    };
+  }
+  if (!commitShaMatches(expectedSha, actualCommitSha)) {
+    return {
+      effectiveStatus: "CONTINUE",
+      doneBlockedByReview: true,
+      reason: `Review commit SHA (${actualCommitSha.slice(0, 7)}) does not match expected commit (${expectedSha.slice(0, 7)}).`,
+    };
   }
 
   if (!isApprovingVerdict(reviewSummary.verdict)) {
