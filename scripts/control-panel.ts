@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import { applyUpdate, checkForUpdates, type UpdateCheckResult } from "./auto-update.ts";
 import { renderControlPanelHtml } from "./control-panel-ui.ts";
 import { findChromePath, nodeBin, openUrl, resolveProviderBinary, stopPid } from "./lib/platform.ts";
 import {
@@ -1245,6 +1246,37 @@ async function getCachedStatusPayload(fresh: boolean): Promise<Record<string, un
   }
 }
 
+const UPDATE_CHECK_CACHE_TTL_MS = 60_000;
+let updateCheckCache: { data: UpdateCheckResult; expiresAt: number } | null = null;
+let updateCheckInFlight: Promise<UpdateCheckResult> | null = null;
+let updateInFlight = false;
+
+async function getCachedUpdateCheck(fresh: boolean): Promise<UpdateCheckResult & { cached: boolean }> {
+  const now = Date.now();
+  if (!fresh && updateCheckCache && updateCheckCache.expiresAt > now) {
+    return { ...updateCheckCache.data, cached: true };
+  }
+  if (!fresh && updateCheckInFlight) {
+    const data = await updateCheckInFlight;
+    return { ...data, cached: true };
+  }
+
+  const run = Promise.resolve()
+    .then(() => checkForUpdates(WORKSPACE_ROOT))
+    .then((result) => {
+      updateCheckCache = { data: result, expiresAt: Date.now() + UPDATE_CHECK_CACHE_TTL_MS };
+      return result;
+    });
+
+  updateCheckInFlight = run;
+  try {
+    const data = await run;
+    return { ...data, cached: false };
+  } finally {
+    if (updateCheckInFlight === run) updateCheckInFlight = null;
+  }
+}
+
 if (import.meta.main) {
   void bootstrap();
 
@@ -1595,6 +1627,73 @@ function startChatgptCallbackServer(opts: {
         });
       } catch (err) {
         return Response.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, { status: 500 });
+      }
+    }
+
+    if (req.method === "GET" && url.pathname === "/api/update/check") {
+      try {
+        const fresh = url.searchParams.get("fresh") === "1";
+        return Response.json(await getCachedUpdateCheck(fresh), { status: 200 });
+      } catch (err) {
+        return Response.json(
+          {
+            ok: false,
+            currentCommit: "",
+            remoteCommit: "",
+            branch: "",
+            behindCount: 0,
+            updateAvailable: false,
+            dirty: false,
+            canAutoUpdate: false,
+            reason: err instanceof Error ? err.message : String(err),
+            checkedAt: new Date().toISOString(),
+            cached: false,
+          },
+          { status: 200 }
+        );
+      }
+    }
+
+    if (req.method === "POST" && url.pathname === "/api/update/apply") {
+      if (updateInFlight) {
+        return Response.json({ ok: false, reason: "update_in_progress" }, { status: 409 });
+      }
+      updateInFlight = true;
+      try {
+        const check = await Promise.resolve().then(() => checkForUpdates(WORKSPACE_ROOT));
+        if (check.dirty || !check.canAutoUpdate) {
+          return Response.json(
+            {
+              ok: false,
+              reason: check.reason || "cannot_auto_update",
+              dirty: check.dirty,
+            },
+            { status: 409 }
+          );
+        }
+        const result = applyUpdate(WORKSPACE_ROOT);
+        updateCheckCache = null;
+        return Response.json(
+          {
+            ...result,
+            restartRequired: result.updated ? true : Boolean(result.restartRequired),
+          },
+          { status: result.ok ? 200 : 500 }
+        );
+      } catch (err) {
+        updateCheckCache = null;
+        return Response.json(
+          {
+            ok: false,
+            updated: false,
+            restartRequired: false,
+            reason: "unexpected_error",
+            message: err instanceof Error ? err.message : String(err),
+          },
+          { status: 500 }
+        );
+      } finally {
+        updateInFlight = false;
       }
     }
 

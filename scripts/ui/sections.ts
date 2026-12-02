@@ -104,6 +104,23 @@ export function renderOverviewView(): string {
         <div class="metric"><label>ChatGPT / Codex (Requests / Tokens / Cost)</label><div id="snapCodex">--</div></div>
       </div>
     </section>
+
+    <section id="updatesCard" class="glass card">
+      <div class="card-head">
+        <div><h3>Updates</h3><small>Local repository version &amp; safe fast-forward updater</small></div>
+        <span id="updateStatusPill" class="pill">--</span>
+      </div>
+      <div class="quota-grid">
+        <div class="metric"><label>Current Branch &amp; Commit</label><div id="updateBranchSha">--</div></div>
+        <div class="metric"><label>Upstream Status</label><div id="updateUpstreamSummary">--</div></div>
+      </div>
+      <div id="updateRestartBanner" class="banner-warn hidden"><strong>Restart required:</strong> <span id="updateRestartText">Update applied. Restart services to load the latest code.</span></div>
+      <div class="btn-row">
+        <button id="btnCheckUpdates" type="button" onclick="loadUpdateStatus(true)">Check for Updates</button>
+        <button id="btnApplyUpdate" type="button" class="btn-primary" onclick="applyUpdate()" disabled>Update Now</button>
+      </div>
+      <div id="updateMsg" class="box">Click "Check for Updates" to inspect upstream status.</div>
+    </section>
   </section>`;
 }
 

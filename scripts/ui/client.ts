@@ -433,8 +433,160 @@ export function renderUiClientScript(defaultSettingsJson: string): string {
     }
   }
 
+  var updateInFlight = false;
+  var lastUpdateState = null;
+
+  function shortShaOf(val) {
+    if (!val || typeof val !== 'string') return '';
+    var s = val.trim();
+    return s.length > 7 ? s.slice(0, 7) : s;
+  }
+
+  function renderUpdateStatus(d) {
+    lastUpdateState = d || null;
+    var applyBtn = el('btnApplyUpdate');
+    var msgBox = el('updateMsg');
+    var branchEl = el('updateBranchSha');
+    var summaryEl = el('updateUpstreamSummary');
+
+    if (!d || typeof d !== 'object') {
+      setPill('updateStatusPill', 'err', 'Offline / Unavailable');
+      if (branchEl) branchEl.textContent = '--';
+      if (summaryEl) summaryEl.textContent = 'Update status unavailable';
+      if (applyBtn) applyBtn.disabled = true;
+      if (msgBox) msgBox.textContent = 'Could not retrieve update status.';
+      return;
+    }
+
+    var branch = pick(d.branch || d.currentBranch, 'detached');
+    var sha = shortShaOf(d.shortSha || d.commitShort || d.shortCommit || d.localShortSha || d.commit || d.headSha || d.localSha);
+    if (branchEl) branchEl.textContent = sha ? (branch + ' @ ' + sha) : String(branch);
+
+    var isDirty = Boolean(d.dirty || d.isDirty || d.workingTreeDirty);
+    var behind = Number(d.behind !== undefined ? d.behind : (d.behindCount !== undefined ? d.behindCount : (d.commitsBehind || 0))) || 0;
+    var ahead = Number(d.ahead !== undefined ? d.ahead : (d.aheadCount !== undefined ? d.aheadCount : (d.commitsAhead || 0))) || 0;
+    var updateAvailable = Boolean(d.updateAvailable);
+    var canAutoUpdate = Boolean(d.canAutoUpdate);
+    var isOffline = d.ok === false || d.available === false || d.offline === true || d.status === 'offline' || d.status === 'unavailable';
+    var reason = d.reason || d.blockedReason || d.error || d.message || '';
+
+    if (isOffline) {
+      setPill('updateStatusPill', 'err', 'Offline / Unavailable');
+      if (summaryEl) summaryEl.textContent = 'Remote unreachable or git unavailable';
+      if (msgBox) msgBox.textContent = reason || 'Unable to reach remote repository.';
+    } else if (isDirty) {
+      setPill('updateStatusPill', 'warn', 'Dirty working tree');
+      if (summaryEl) {
+        summaryEl.textContent = updateAvailable
+          ? ('Update available (+' + (behind > 0 ? behind : 1) + '), local changes present')
+          : 'Uncommitted local changes detected';
+      }
+      if (msgBox) msgBox.textContent = reason || 'Commit or stash local changes before updating.';
+    } else if (updateAvailable) {
+      setPill('updateStatusPill', 'info', 'Update available (+' + (behind > 0 ? behind : 1) + ')');
+      var remoteSha = shortShaOf(d.remoteShortSha || d.upstreamShortSha || d.remoteSha || d.upstreamSha);
+      if (summaryEl) {
+        summaryEl.textContent = (behind > 0 ? (behind + ' commit' + (behind === 1 ? '' : 's') + ' behind') : 'Newer commits available')
+          + (remoteSha ? (' (' + remoteSha + ')') : '');
+      }
+      if (msgBox) {
+        msgBox.textContent = reason || (canAutoUpdate
+          ? 'Ready to fast-forward update.'
+          : 'Auto-update is not available for the current branch state.');
+      }
+    } else {
+      setPill('updateStatusPill', 'ok', 'Up to date');
+      if (summaryEl) summaryEl.textContent = ahead > 0 ? ('Up to date (' + ahead + ' ahead)') : 'Up to date with upstream';
+      if (msgBox) msgBox.textContent = reason || 'Local repository is up to date.';
+    }
+
+    if (applyBtn) {
+      applyBtn.disabled = updateInFlight || !(updateAvailable && canAutoUpdate);
+    }
+  }
+
+  window.loadUpdateStatus = async function (fresh) {
+    var checkBtn = el('btnCheckUpdates');
+    var applyBtn = el('btnApplyUpdate');
+    if (checkBtn) checkBtn.disabled = true;
+    if (fresh && el('updateMsg')) el('updateMsg').textContent = 'Checking for updates...';
+    try {
+      var r = await req('/api/update/check' + (fresh ? '?fresh=1' : ''), 'GET');
+      if (!r.ok || !r.data) {
+        var errMsg = (r.data && (r.data.error || r.data.message)) || ('HTTP ' + r.status);
+        renderUpdateStatus({ ok: false, error: errMsg });
+        if (fresh) toast('Update check failed: ' + errMsg, true);
+        return;
+      }
+      renderUpdateStatus(r.data);
+      if (fresh) toast('Update check complete');
+    } catch (e) {
+      var msg = e && e.message ? e.message : String(e);
+      renderUpdateStatus({ ok: false, error: msg });
+      if (fresh) toast('Update check failed', true);
+    } finally {
+      if (checkBtn) checkBtn.disabled = false;
+      if (applyBtn && lastUpdateState) {
+        applyBtn.disabled = updateInFlight || !(Boolean(lastUpdateState.updateAvailable) && Boolean(lastUpdateState.canAutoUpdate));
+      }
+    }
+  };
+
+  window.applyUpdate = async function () {
+    if (updateInFlight) return;
+    var applyBtn = el('btnApplyUpdate');
+    var checkBtn = el('btnCheckUpdates');
+    var msgBox = el('updateMsg');
+    var banner = el('updateRestartBanner');
+    var bannerText = el('updateRestartText');
+
+    updateInFlight = true;
+    if (applyBtn) applyBtn.disabled = true;
+    if (checkBtn) checkBtn.disabled = true;
+    if (msgBox) msgBox.textContent = 'Applying update...';
+
+    var succeeded = false;
+    try {
+      var r = await req('/api/update/apply', 'POST', {});
+      var data = r.data || {};
+      if (!r.ok || data.ok === false) {
+        var errMsg = data.error || data.reason || data.message || r.text || ('HTTP ' + r.status);
+        if (msgBox) msgBox.textContent = 'Update failed: ' + errMsg;
+        if (data.dirty || data.isDirty || data.workingTreeDirty) {
+          setPill('updateStatusPill', 'warn', 'Dirty working tree');
+          if (lastUpdateState) lastUpdateState.canAutoUpdate = false;
+        }
+        toast('Update failed: ' + errMsg, true);
+        return;
+      }
+
+      succeeded = true;
+      if (data.restartRequired && banner) {
+        banner.className = 'banner-warn';
+        if (bannerText) {
+          bannerText.textContent = data.restartMessage || 'Update applied. Restart the Control Panel and local services to run the new version.';
+        }
+      }
+      if (msgBox) msgBox.textContent = data.message || 'Update applied successfully.';
+      toast('Update applied');
+    } catch (e) {
+      var msg = e && e.message ? e.message : String(e);
+      if (msgBox) msgBox.textContent = 'Update error: ' + msg;
+      toast('Update error', true);
+    } finally {
+      updateInFlight = false;
+      if (checkBtn) checkBtn.disabled = false;
+      if (succeeded) {
+        await window.loadUpdateStatus(true);
+      } else if (applyBtn) {
+        applyBtn.disabled = !(lastUpdateState && Boolean(lastUpdateState.updateAvailable) && Boolean(lastUpdateState.canAutoUpdate));
+      }
+    }
+  };
+
   initNav();
   loadSettings();
+  window.loadUpdateStatus(false);
   window.refreshStatus(false);
   setInterval(function () { if (!document.hidden) window.refreshStatus(false); }, 6000);
 })();`;

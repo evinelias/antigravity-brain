@@ -2,7 +2,8 @@
   "license": "MIT",
   "scripts": {
     "setup": "bun run scripts/setup.ts",
-    "start": "bun run scripts/control-panel.ts",
+    "start": "bun scripts/auto-update.ts --startup && bun scripts/control-panel.ts",
+    "update": "bun scripts/auto-update.ts",
     "stop": "bun -e \"fetch('http://127.0.0.1:20129/api/stop-all',{method:'POST'}).then(r=>r.json()).then(console.log).catch(()=>console.log('Stack not running.'))\"",
     "status": "bun -e \"fetch('http://127.0.0.1:20129/api/status?fresh=1').then(r=>r.json()).then(s=>console.log(JSON.stringify({omniroute:s.omniroute,geminiWeb:s.geminiWeb,mcpBridgeReady:s.mcpBridgeReady,chain:s.telemetry?.omniroute?.brainComboChain},null,2))).catch(()=>console.log('Control panel offline.'))\"",
     "test": "bun test"
