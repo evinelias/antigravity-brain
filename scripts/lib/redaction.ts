@@ -148,3 +148,98 @@ export function redactSensitiveOutput(
 
   return output;
 }
+
+export interface PrepareExternalPromptInput {
+  system: string;
+  user: string;
+  maxChars?: number;
+  customPatterns?: readonly string[];
+}
+
+export interface PreparedExternalPrompt {
+  system: string;
+  user: string;
+  redacted: boolean;
+  truncated: boolean;
+  totalChars: number;
+}
+
+function sliceSafeUtf16(text: string, maxLen: number): string {
+  if (maxLen <= 0) return "";
+  if (text.length <= maxLen) return text;
+  let end = maxLen;
+  const code = text.charCodeAt(end - 1);
+  if (code >= 0xd800 && code <= 0xdbff) {
+    end -= 1;
+  }
+  return text.slice(0, end);
+}
+
+function truncateWithMarker(text: string, maxLen: number, label: string): string {
+  const limit = Math.max(0, Math.floor(maxLen));
+  if (limit === 0) return "";
+  if (text.length <= limit) return text;
+  const buildMarker = (omitted: number) =>
+    `\n[... ${label} truncated (${omitted} chars omitted) ...]`;
+  let keep = Math.max(0, limit - buildMarker(text.length).length);
+  let sliced = sliceSafeUtf16(text, keep);
+  let marker = buildMarker(Math.max(1, text.length - sliced.length));
+  if (sliced.length + marker.length > limit) {
+    keep = Math.max(0, limit - marker.length);
+    sliced = sliceSafeUtf16(text, keep);
+    marker = buildMarker(Math.max(1, text.length - sliced.length));
+  }
+  const combined = `${sliced}${marker}`;
+  return combined.length <= limit ? combined : sliceSafeUtf16(combined, limit);
+}
+
+export function prepareExternalPrompt(
+  input: PrepareExternalPromptInput
+): PreparedExternalPrompt {
+  const rawSystem = typeof input.system === "string" ? input.system : "";
+  const rawUser = typeof input.user === "string" ? input.user : "";
+
+  const redactedSystem = redactSensitiveOutput(rawSystem, input.customPatterns);
+  const redactedUser = redactSensitiveOutput(rawUser, input.customPatterns);
+  const redacted = redactedSystem !== rawSystem || redactedUser !== rawUser;
+
+  if (typeof input.maxChars !== "number" || !Number.isFinite(input.maxChars)) {
+    return {
+      system: redactedSystem,
+      user: redactedUser,
+      redacted,
+      truncated: false,
+      totalChars: redactedSystem.length + redactedUser.length,
+    };
+  }
+
+  const limit = Math.max(0, Math.floor(input.maxChars));
+  if (redactedSystem.length + redactedUser.length <= limit) {
+    return {
+      system: redactedSystem,
+      user: redactedUser,
+      redacted,
+      truncated: false,
+      totalChars: redactedSystem.length + redactedUser.length,
+    };
+  }
+
+  let finalSystem: string;
+  let finalUser: string;
+  if (redactedSystem.length > limit) {
+    finalSystem = truncateWithMarker(redactedSystem, limit, "system");
+    finalUser = "";
+  } else {
+    finalSystem = redactedSystem;
+    const remainingForUser = Math.max(0, limit - finalSystem.length);
+    finalUser = truncateWithMarker(redactedUser, remainingForUser, "user");
+  }
+
+  return {
+    system: finalSystem,
+    user: finalUser,
+    redacted,
+    truncated: true,
+    totalChars: finalSystem.length + finalUser.length,
+  };
+}

@@ -1,12 +1,16 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
+import { prepareExternalPrompt } from "../lib/redaction.ts";
 import {
   buildApplyStructuredContent,
+  buildBudgetedCoderPrompt,
   buildConsultBrainUserPrompt,
   budgetPlannerText,
   createSseDeltaParser,
   deduplicateAndBudgetContextFiles,
+  DEFAULT_CODER_MAX_CHARS,
+  rankContextFilesByRelevance,
   DEFAULT_PLANNER_HANDOUT_BUDGET_CHARS,
   DEFAULT_PLANNER_MEMORY_BUDGET_CHARS,
   DEFAULT_PLANNER_REVIEW_BUDGET_CHARS,
@@ -321,5 +325,48 @@ describe("Phase 44: async verifyCmd & cumulative repair time budget", () => {
     const emojiText = "A".repeat(49) + "🚀" + "B".repeat(20);
     const safeSlice = budgetPlannerText(emojiText, 120, "EMOJI");
     expect(safeSlice.length).toBeLessThanOrEqual(120);
+  });
+
+  test("Phase 55: prepareExternalPrompt redacts before truncation, preserves UTF-16 pairs, and enforces maxChars", () => {
+    const res = prepareExternalPrompt({
+      system: "SYS",
+      user: "prefix secret_custom_999 Bearer abc/xyz+1== " + "🚀".repeat(20) + " tail",
+      customPatterns: ["secret_custom_[0-9]+"],
+      maxChars: 80,
+    });
+    expect(res.redacted).toBe(true);
+    expect(res.truncated).toBe(true);
+    expect(res.system).toBe("SYS");
+    expect(res.totalChars).toBe(res.system.length + res.user.length);
+    expect(res.totalChars).toBeLessThanOrEqual(80);
+    expect(res.user).not.toContain("secret_custom_999");
+    expect(res.user).not.toContain("abc/xyz+1==");
+    // No lone surrogates
+    expect(() => encodeURIComponent(res.user)).not.toThrow();
+  });
+
+  test("Phase 55: rankContextFilesByRelevance and buildBudgetedCoderPrompt enforce DEFAULT_CODER_MAX_CHARS", () => {
+    expect(DEFAULT_CODER_MAX_CHARS).toBe(80_000);
+    const ranked = rankContextFilesByRelevance(
+      ["docs/other.md", "src/auth/helper.ts", "src/db/pool.ts"],
+      ["src/auth/login.ts"],
+      "Update pool.ts connection handling",
+    );
+    expect(ranked[0]).toBe("src/db/pool.ts");
+    expect(ranked[1]).toBe("src/auth/helper.ts");
+    expect(ranked[2]).toBe("docs/other.md");
+
+    const budgeted = buildBudgetedCoderPrompt({
+      system: "SYS",
+      instruction: "Fix auth",
+      memory: "M".repeat(2000) + " Bearer secret_mem_123",
+      repairOutput: "R".repeat(2000) + " sk-live-secret-99999",
+      contextFiles: [{ path: "src/a.ts", content: "C".repeat(2000) }],
+      targetFiles: ["src/a.ts"],
+      maxChars: 900,
+    });
+    expect(budgeted.totalChars).toBeLessThanOrEqual(900);
+    expect(budgeted.system + budgeted.user).not.toContain("secret_mem_123");
+    expect(budgeted.system + budgeted.user).not.toContain("sk-live-secret-99999");
   });
 });

@@ -6,7 +6,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import { loadBrainSettings, type BrainSettings } from "./lib/settings.ts";
-import { redactSensitiveOutput } from "./lib/redaction.ts";
+import { prepareExternalPrompt, redactSensitiveOutput } from "./lib/redaction.ts";
 
 export function resolveReviewRequestModel(settings: Pick<BrainSettings, "review">): string {
   const pinned = settings.review.reviewerModel?.trim() ?? "";
@@ -1056,6 +1056,332 @@ export async function deduplicateAndBudgetContextFiles(opts: {
   return { dedupedContextFiles, sections, omittedPaths, totalChars: usedChars };
 }
 
+export const DEFAULT_CODER_MAX_CHARS = 80_000;
+
+function extractRelevanceTokens(text: string): Set<string> {
+  const tokens = new Set<string>();
+  const matches = text.toLowerCase().match(/[a-z0-9_]{3,}/g) ?? [];
+  for (const m of matches) {
+    tokens.add(m);
+  }
+  return tokens;
+}
+
+function stripTestSuffix(stem: string): string {
+  return stem.replace(/\.(?:test|spec)$/i, "");
+}
+
+export function rankContextFilesByRelevance(
+  contextFiles: readonly string[],
+  targetFiles?: readonly string[],
+  instruction?: string
+): string[] {
+  if (!Array.isArray(contextFiles) || contextFiles.length <= 1) {
+    return Array.isArray(contextFiles) ? [...contextFiles] : [];
+  }
+
+  const instrLower = (instruction ?? "").toLowerCase();
+  const instrTokens = extractRelevanceTokens(instruction ?? "");
+
+  const normTargets = (targetFiles ?? []).map((t) => {
+    const norm = normalizeRelPosix(t.trim()).toLowerCase();
+    const dir = path.posix.dirname(norm);
+    const base = path.posix.basename(norm);
+    const ext = path.posix.extname(base);
+    const stem = stripTestSuffix(ext ? base.slice(0, -ext.length) : base);
+    const dirSegments = dir === "." ? [] : dir.split("/").filter(Boolean);
+    return { norm, dir, base, stem, dirSegments };
+  });
+
+  const scored = contextFiles.map((rawPath, index) => {
+    const norm = normalizeRelPosix(rawPath.trim()).toLowerCase();
+    const dir = path.posix.dirname(norm);
+    const base = path.posix.basename(norm);
+    const ext = path.posix.extname(base);
+    const rawStem = ext ? base.slice(0, -ext.length) : base;
+    const stem = stripTestSuffix(rawStem);
+    const dirSegments = dir === "." ? [] : dir.split("/").filter(Boolean);
+
+    let score = 0;
+
+    if (instrLower.length > 0) {
+      if (norm.length > 0 && instrLower.includes(norm)) {
+        score += 100;
+      } else if (base.length > 0 && instrLower.includes(base)) {
+        score += 60;
+      } else if (stem.length >= 3 && instrTokens.has(stem)) {
+        score += 30;
+      }
+
+      const pathTokens = extractRelevanceTokens(norm);
+      let overlap = 0;
+      for (const tok of pathTokens) {
+        if (instrTokens.has(tok)) {
+          overlap += 1;
+        }
+      }
+      score += Math.min(25, overlap * 5);
+    }
+
+    let bestTargetBonus = 0;
+    for (const target of normTargets) {
+      let bonus = 0;
+      if (dir === target.dir && dir !== ".") {
+        bonus += 40;
+      }
+      if (stem.length >= 3 && stem === target.stem) {
+        bonus += 35;
+      }
+      let sharedPrefix = 0;
+      const minLen = Math.min(dirSegments.length, target.dirSegments.length);
+      for (let i = 0; i < minLen; i++) {
+        if (dirSegments[i] === target.dirSegments[i]) {
+          sharedPrefix += 1;
+        } else {
+          break;
+        }
+      }
+      bonus += Math.min(20, sharedPrefix * 10);
+      if (bonus > bestTargetBonus) {
+        bestTargetBonus = bonus;
+      }
+    }
+    score += bestTargetBonus;
+
+    return { rawPath, index, score };
+  });
+
+  scored.sort((a, b) => (b.score !== a.score ? b.score - a.score : a.index - b.index));
+  return scored.map((item) => item.rawPath);
+}
+
+export interface CoderContextFileEntry {
+  path: string;
+  content: string;
+}
+
+export interface BuildBudgetedCoderPromptOptions {
+  system?: string;
+  instruction: string;
+  targetFiles?: readonly string[];
+  memory?: string;
+  repairOutput?: string;
+  contextFiles?: readonly CoderContextFileEntry[];
+  coderMaxChars?: number;
+  maxChars?: number;
+  customPatterns?: readonly string[];
+  redactionPatterns?: readonly string[];
+}
+
+export interface BudgetedCoderPromptResult {
+  system: string;
+  user: string;
+  redacted: boolean;
+  truncated: boolean;
+  totalChars: number;
+  rankedContextFiles: string[];
+  omittedContextFiles: string[];
+}
+
+function budgetCoderSectionBody(text: string, maxChars: number, label: string): string {
+  const limit = Math.max(0, Math.floor(maxChars));
+  if (limit === 0) return "";
+  if (text.length <= limit) return text;
+  const buildMarker = (omitted: number) =>
+    `\n[... ${label} truncated (${omitted} chars omitted to fit coder budget) ...]`;
+  let keep = Math.max(0, limit - buildMarker(text.length).length);
+  let sliced = sliceSafeUtf16(text, keep);
+  let marker = buildMarker(Math.max(1, text.length - sliced.length));
+  if (sliced.length + marker.length > limit) {
+    keep = Math.max(0, limit - marker.length);
+    sliced = sliceSafeUtf16(text, keep);
+    marker = buildMarker(Math.max(1, text.length - sliced.length));
+  }
+  const combined = `${sliced}${marker}`;
+  return combined.length <= limit ? combined : sliceSafeUtf16(combined, limit);
+}
+
+export function buildBudgetedCoderPrompt(
+  opts: BuildBudgetedCoderPromptOptions
+): BudgetedCoderPromptResult {
+  const patterns = opts.customPatterns ?? opts.redactionPatterns;
+  const rawLimit = opts.coderMaxChars ?? opts.maxChars ?? DEFAULT_CODER_MAX_CHARS;
+  const limit = Number.isFinite(rawLimit) ? Math.max(0, Math.floor(rawLimit)) : DEFAULT_CODER_MAX_CHARS;
+
+  const rawSystem = opts.system ?? APPLY_SYSTEM_PROMPT;
+  const redactedSystem = redactSensitiveOutput(rawSystem, patterns);
+  let anyRedacted = redactedSystem !== rawSystem;
+
+  const redactField = (val?: string): string => {
+    const raw = typeof val === "string" ? val : "";
+    if (!raw) return "";
+    const safe = redactSensitiveOutput(raw, patterns);
+    if (safe !== raw) anyRedacted = true;
+    return safe;
+  };
+
+  const safeMemory = redactField(opts.memory?.trim());
+  const safeRepairOutput = redactField(opts.repairOutput?.trim());
+  const safeInstruction = redactField(opts.instruction.trim());
+
+  const contextByPath = new Map<string, string>();
+  const rawContextPaths: string[] = [];
+  for (const entry of opts.contextFiles ?? []) {
+    if (!entry || typeof entry.path !== "string") continue;
+    if (contextByPath.has(entry.path)) continue;
+    rawContextPaths.push(entry.path);
+    contextByPath.set(entry.path, redactField(entry.content));
+  }
+
+  const rankedContextFiles = rankContextFilesByRelevance(
+    rawContextPaths,
+    opts.targetFiles,
+    safeInstruction
+  );
+
+  interface CoderPromptPart {
+    key: "memory" | "targets" | "context" | "repair" | "instruction";
+    path?: string;
+    header: string;
+    rawBody: string;
+    label: string;
+    text: string;
+    dropped: boolean;
+  }
+
+  const parts: CoderPromptPart[] = [];
+
+  if (safeMemory.length > 0) {
+    parts.push({
+      key: "memory",
+      header: "## MEMORY.md\n",
+      rawBody: safeMemory,
+      label: "MEMORY.md",
+      text: `## MEMORY.md\n${safeMemory}`,
+      dropped: false,
+    });
+  }
+
+  if (opts.targetFiles && opts.targetFiles.length > 0) {
+    const targetsBody = redactField(opts.targetFiles.join("\n"));
+    parts.push({
+      key: "targets",
+      header: "## ALLOWED TARGET FILES\n",
+      rawBody: targetsBody,
+      label: "ALLOWED TARGET FILES",
+      text: `## ALLOWED TARGET FILES\n${targetsBody}`,
+      dropped: false,
+    });
+  }
+
+  for (const rel of rankedContextFiles) {
+    const body = contextByPath.get(rel) ?? "";
+    const header = `## CONTEXT FILE: ${rel}\n`;
+    parts.push({
+      key: "context",
+      path: rel,
+      header,
+      rawBody: body,
+      label: rel,
+      text: `${header}${body}`,
+      dropped: false,
+    });
+  }
+
+  if (safeRepairOutput.length > 0) {
+    parts.push({
+      key: "repair",
+      header: "## VERIFICATION FAILURE OUTPUT\n",
+      rawBody: safeRepairOutput,
+      label: "VERIFICATION FAILURE OUTPUT",
+      text: `## VERIFICATION FAILURE OUTPUT\n${safeRepairOutput}`,
+      dropped: false,
+    });
+  }
+
+  if (safeInstruction.length > 0) {
+    parts.push({
+      key: "instruction",
+      header: "## INSTRUCTION\n",
+      rawBody: safeInstruction,
+      label: "INSTRUCTION",
+      text: `## INSTRUCTION\n${safeInstruction}`,
+      dropped: false,
+    });
+  }
+
+  const sep = "\n\n---\n\n";
+  const render = () =>
+    parts
+      .filter((p) => !p.dropped)
+      .map((p) => p.text)
+      .join(sep);
+
+  const userBudget = Math.max(0, limit - redactedSystem.length);
+  const omittedContextFiles: string[] = [];
+  let wasTruncated = false;
+
+  const trimPart = (part: CoderPromptPart, allowDrop: boolean): boolean => {
+    const current = render();
+    if (current.length <= userBudget) return true;
+    const excess = current.length - userBudget;
+    const targetSectionLen = part.text.length - excess;
+    if (allowDrop && targetSectionLen <= part.header.length) {
+      part.dropped = true;
+      wasTruncated = true;
+      if (part.key === "context" && part.path) {
+        omittedContextFiles.push(part.path);
+      }
+      return render().length <= userBudget;
+    }
+    const allowedBody = Math.max(0, targetSectionLen - part.header.length);
+    if (allowedBody === 0 && allowDrop) {
+      part.dropped = true;
+      wasTruncated = true;
+      if (part.key === "context" && part.path) {
+        omittedContextFiles.push(part.path);
+      }
+      return render().length <= userBudget;
+    }
+    const boundedBody = budgetCoderSectionBody(part.rawBody, allowedBody, part.label);
+    part.text = `${part.header}${boundedBody}`;
+    wasTruncated = true;
+    return render().length <= userBudget;
+  };
+
+  // Priority trimming order: contextFiles (lowest relevance first) -> MEMORY.md -> repairOutput -> instruction
+  const contextParts = parts.filter((p) => p.key === "context");
+  for (let i = contextParts.length - 1; i >= 0; i--) {
+    if (render().length <= userBudget) break;
+    trimPart(contextParts[i], true);
+  }
+
+  for (const key of ["memory", "repair", "instruction"] as const) {
+    if (render().length <= userBudget) break;
+    const part = parts.find((p) => p.key === key && !p.dropped);
+    if (part) {
+      trimPart(part, key !== "instruction");
+    }
+  }
+
+  const prepared = prepareExternalPrompt({
+    system: redactedSystem,
+    user: render(),
+    maxChars: limit,
+    customPatterns: patterns,
+  });
+
+  return {
+    system: prepared.system,
+    user: prepared.user,
+    redacted: anyRedacted || prepared.redacted,
+    truncated: wasTruncated || prepared.truncated,
+    totalChars: prepared.totalChars,
+    rankedContextFiles,
+    omittedContextFiles,
+  };
+}
+
 export function buildApplyStructuredContent(opts: {
   parsedStatus: string;
   shouldStop: boolean;
@@ -1078,7 +1404,6 @@ export function buildApplyStructuredContent(opts: {
     repairAttempts: opts.repairAttempts ?? 0,
   };
 }
-
 export interface AppliedFileManifest {
   path: string;
   action: "created" | "updated" | "would_create" | "would_update";
@@ -1914,29 +2239,44 @@ server.registerTool(
           : rawMem;
     } catch {}
 
-    const contextSections: string[] = [];
-    if (memorySnippet) contextSections.push("## MEMORY.md\n" + memorySnippet);
-    if (targetFiles && targetFiles.length > 0) {
-      contextSections.push("## ALLOWED TARGET FILES\n" + targetFiles.join("\n"));
-    }
+    const contextEntries: CoderContextFileEntry[] = [];
     if (contextFiles && contextFiles.length > 0) {
       try {
-        const budgeted = await deduplicateAndBudgetContextFiles({
-          targetRoot,
-          targetFiles,
-          contextFiles,
-        });
-        contextSections.push(...budgeted.sections);
+        const targetKeys = new Set<string>(
+          (targetFiles ?? []).map((t) => normalizeDedupPath(targetRoot, t))
+        );
+        const seenContext = new Set<string>();
+        const uniqueContextPaths: string[] = [];
+        for (const rel of contextFiles) {
+          const key = normalizeDedupPath(targetRoot, rel);
+          if (targetKeys.has(key) || seenContext.has(key)) continue;
+          seenContext.add(key);
+          uniqueContextPaths.push(rel);
+        }
+        const rankedPaths = rankContextFilesByRelevance(uniqueContextPaths, targetFiles, instruction);
+        for (const rel of rankedPaths) {
+          const safePath = resolveSafeWorkspaceReadPath(targetRoot, rel);
+          const content = await readFile(safePath, "utf8");
+          contextEntries.push({ path: rel, content });
+        }
       } catch (err) {
         return errorResult(
           `Invalid contextFile: ${err instanceof Error ? err.message : String(err)}`
         );
       }
     }
-    contextSections.push("## INSTRUCTION\n" + instruction.trim());
 
     const targetModel = model?.trim() || defaultModel;
     const brainSettings = loadBrainSettings(BRAIN_HOME);
+    const preparedApply = buildBudgetedCoderPrompt({
+      system: APPLY_SYSTEM_PROMPT,
+      instruction: instruction.trim(),
+      targetFiles,
+      memory: memorySnippet,
+      contextFiles: contextEntries,
+      coderMaxChars: DEFAULT_CODER_MAX_CHARS,
+      customPatterns: brainSettings.security.redactionPatterns,
+    });
     const timeoutMs =
       Number(process.env.OMNIROUTE_APPLY_TIMEOUT_MS) || brainSettings.execution.requestTimeoutSec * 1000;
 
@@ -1950,8 +2290,8 @@ server.registerTool(
         apiKey: rawKey,
         model: targetModel,
         messages: [
-          { role: "system", content: APPLY_SYSTEM_PROMPT },
-          { role: "user", content: contextSections.join("\n\n---\n\n") },
+          { role: "system", content: preparedApply.system },
+          { role: "user", content: preparedApply.user },
         ],
         timeoutMs,
         heartbeatMs: brainSettings.execution.mcpProgressHeartbeatMs,
@@ -2094,22 +2434,25 @@ server.registerTool(
           repairAttempts += 1;
           try {
             const repairFiles = Array.from(new Set([...applied.map((f) => f.path), ...(targetFiles || [])]));
-            const fileSnapshots: string[] = [];
+            const repairContextEntries: CoderContextFileEntry[] = [];
             for (const rel of repairFiles) {
               try {
                 const safe = resolveSafeTargetPath(targetRoot, rel);
                 if (existsSync(safe)) {
                   const text = readFileSync(safe, "utf8").slice(0, 40_000);
-                  fileSnapshots.push(`## CURRENT FILE: ${rel}\n${text}`);
+                  repairContextEntries.push({ path: rel, content: text });
                 }
               } catch { /* ignore */ }
             }
-            const repairPrompt = [
-              `The previous edit failed verification (${verifyCmd}):`,
-              verifyOutput,
-              ...fileSnapshots,
-              "Fix the issue using ===PATCH:=== or ===FILE:=== blocks.",
-            ].join("\n\n");
+            const preparedRepair = buildBudgetedCoderPrompt({
+              system: APPLY_SYSTEM_PROMPT,
+              instruction: `The previous edit failed verification (${verifyCmd}). Fix the issue using ===PATCH:=== or ===FILE:=== blocks.`,
+              targetFiles,
+              repairOutput: verifyOutput,
+              contextFiles: repairContextEntries,
+              coderMaxChars: DEFAULT_CODER_MAX_CHARS,
+              customPatterns: brainSettings.security.redactionPatterns,
+            });
 
             const repairTimeoutMs = Math.min(timeoutMs, remGenMs);
             const repairStream = await streamOmniRouteCompletion({
@@ -2117,8 +2460,8 @@ server.registerTool(
               apiKey: rawKey,
               model: targetModel,
               messages: [
-                { role: "system", content: APPLY_SYSTEM_PROMPT },
-                { role: "user", content: repairPrompt },
+                { role: "system", content: preparedRepair.system },
+                { role: "user", content: preparedRepair.user },
               ],
               timeoutMs: repairTimeoutMs,
               heartbeatMs: brainSettings.execution.mcpProgressHeartbeatMs,
@@ -2350,13 +2693,22 @@ server.registerTool(
           "```",
         ].join("\n");
 
+        const reviewerSystemPrompt = buildReviewerSystemPrompt();
+        const effectiveMaxDiffChars = maxDiffChars ?? brainSettings.review.maxDiffChars;
+        const preparedReview = prepareExternalPrompt({
+          system: reviewerSystemPrompt,
+          user: batchUserPrompt,
+          customPatterns: brainSettings.security.redactionPatterns,
+          maxChars: effectiveMaxDiffChars + reviewerSystemPrompt.length + 4_000,
+        });
+
         const streamed = await streamOmniRouteCompletion({
           baseUrl,
           apiKey: rawKey,
           model: targetModel,
           messages: [
-            { role: "system", content: buildReviewerSystemPrompt() },
-            { role: "user", content: batchUserPrompt },
+            { role: "system", content: preparedReview.system },
+            { role: "user", content: preparedReview.user },
           ],
           timeoutMs: brainSettings.review.timeoutSec * 1000,
           heartbeatMs: brainSettings.execution.mcpProgressHeartbeatMs,
@@ -2364,7 +2716,11 @@ server.registerTool(
         });
 
         routedModel = streamed.model;
-        const parsedBatch = parseReviewSummary(streamed.text);
+        const safeReviewText = redactSensitiveOutput(
+          streamed.text,
+          brainSettings.security.redactionPatterns
+        );
+        const parsedBatch = parseReviewSummary(safeReviewText);
         totalP0 += parsedBatch.p0Count;
         totalP1 += parsedBatch.p1Count;
         totalP2 += parsedBatch.p2Count;
@@ -2386,11 +2742,11 @@ server.registerTool(
 
         batchSections.push(
           batch.totalBatches > 1
-            ? `### Batch ${batch.batchIndex}/${batch.totalBatches} (${batch.files.join(", ")})\n${streamed.text
+            ? `### Batch ${batch.batchIndex}/${batch.totalBatches} (${batch.files.join(", ")})\n${safeReviewText
                 .trim()
                 .replace(/^##\s+Verdict\b/gim, "#### Batch Verdict")
                 .replace(/^Verdict\s*:/gim, "BatchVerdict:")}`
-            : streamed.text.trim()
+            : safeReviewText.trim()
         );
       }
 
@@ -2430,8 +2786,9 @@ server.registerTool(
         "",
       ].join("\n");
 
-      await writeFile(reviewPath, doc, "utf8");
-      await writeFile(historyPath, doc, "utf8");
+      const safeDoc = redactSensitiveOutput(doc, brainSettings.security.redactionPatterns);
+      await writeFile(reviewPath, safeDoc, "utf8");
+      await writeFile(historyPath, safeDoc, "utf8");
 
       return {
         content: [
@@ -2466,7 +2823,10 @@ server.registerTool(
         },
       };
     } catch (err) {
-      const reason = err instanceof Error ? err.message : String(err);
+      const reason = redactSensitiveOutput(
+        err instanceof Error ? err.message : String(err),
+        brainSettings.security.redactionPatterns
+      );
       return {
         content: [
           {
