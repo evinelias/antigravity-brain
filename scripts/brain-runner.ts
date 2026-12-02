@@ -185,14 +185,37 @@ export function acquireRunnerLock(
     throw new Error(`Runner lock at ${lockPath} is unreadable/uninitialized within grace window`);
   }
 
+  const claimPath = `${lockPath}.stale.${process.pid}.${Math.random().toString(36).slice(2, 8)}`;
   try {
-    fs.unlinkSync(lockPath);
-  } catch (unlinkErr) {
-    if ((unlinkErr as NodeJS.ErrnoException)?.code !== "ENOENT") {
-      throw unlinkErr;
+    fs.renameSync(lockPath, claimPath);
+    try {
+      fs.unlinkSync(claimPath);
+    } catch {
+      // Ignore cleanup failure on claimed stale file
     }
+  } catch (renameErr) {
+    const code = (renameErr as NodeJS.ErrnoException)?.code;
+    if (code !== "ENOENT") {
+      throw renameErr;
+    }
+    // Another contender already claimed/removed the stale lock; fall through to tryCreate() which fails closed if contended
   }
   tryCreate();
+}
+
+export function resolveResumeStartTurn(prior: RunnerState | null): number {
+  if (!prior || prior.status === "done") return 1;
+  if (prior.turn < 1) return 1;
+  return prior.phase === "turn-complete" ? prior.turn + 1 : prior.turn;
+}
+
+export function resolveCatchOutcome(shuttingDown: boolean): {
+  status: "cancelled" | "error";
+  exitCode: number;
+} {
+  return shuttingDown
+    ? { status: "cancelled", exitCode: RUNNER_EXIT_CODES.CANCELLED }
+    : { status: "error", exitCode: RUNNER_EXIT_CODES.ERROR };
 }
 
 export function releaseRunnerLock(lockPath: string, ownerRunId: string): void {
@@ -952,6 +975,7 @@ export async function runHeadlessLoop(
       });
       return resolveRunnerExitCode({ status: termStatus, stopReason: applyParsed.haltReason });
     }
+    persistFn({ status: "running", turn, phase: "turn-complete" });
   }
 
   logFn(`Reached maxTurns (${cfg.maxTurns}); stopping.`);
@@ -1008,9 +1032,9 @@ async function main() {
   if (cfg.resume) {
     try {
       const prior = loadRunnerState(statePath, cfg.workspace);
-      if (prior && prior.turn >= 1 && prior.status !== "done") {
-        startTurn = prior.turn + 1;
-        priorStartedAt = prior.startedAt || priorStartedAt;
+      startTurn = resolveResumeStartTurn(prior);
+      if (prior?.startedAt) {
+        priorStartedAt = prior.startedAt;
       }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -1106,10 +1130,17 @@ async function main() {
     });
     process.exitCode = exitCode;
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    log(`Fatal error: ${message}`);
-    persistState({ status: "error", phase: "error", lastError: redactSecrets(message) });
-    process.exitCode = RUNNER_EXIT_CODES.ERROR;
+    const outcome = resolveCatchOutcome(shuttingDown);
+    if (outcome.status === "cancelled") {
+      log("In-flight operation aborted due to cancellation signal.");
+      persistState({ status: "cancelled", phase: "signal" });
+      process.exitCode = outcome.exitCode;
+    } else {
+      const message = err instanceof Error ? err.message : String(err);
+      log(`Fatal error: ${message}`);
+      persistState({ status: "error", phase: "error", lastError: redactSecrets(message) });
+      process.exitCode = outcome.exitCode;
+    }
   } finally {
     process.off("SIGINT", onSigInt);
     process.off("SIGTERM", onSigTerm);

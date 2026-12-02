@@ -1856,15 +1856,16 @@ server.registerTool(
       const repairBudgetMs = brainSettings.workflow.maxRepairDurationSec * 1000;
 
       for (let attempt = 0; attempt <= maxRepairs; attempt++) {
-        if (attempt > 0 && isRepairTimeBudgetExceeded(repairStartedAtMs, Date.now(), repairBudgetMs)) {
-          repairTimeBudgetExhausted = true;
-          verifyOutput = `${verifyOutput}\n[repair-budget] Cumulative repair time budget (${brainSettings.workflow.maxRepairDurationSec}s) exhausted before verification; stopping repair loop.`.trim();
-          break;
+        let verifyTimeoutMs = 60_000;
+        if (attempt > 0) {
+          const remVerifyMs = getRemainingRepairBudgetMs(repairStartedAtMs, Date.now(), repairBudgetMs);
+          if (remVerifyMs <= 0) {
+            repairTimeBudgetExhausted = true;
+            verifyOutput = `${verifyOutput}\n[repair-budget] Cumulative repair time budget (${brainSettings.workflow.maxRepairDurationSec}s) exhausted before verification; stopping repair loop.`.trim();
+            break;
+          }
+          verifyTimeoutMs = Math.min(60_000, remVerifyMs);
         }
-        const verifyTimeoutMs =
-          attempt > 0
-            ? Math.min(60_000, Math.max(100, getRemainingRepairBudgetMs(repairStartedAtMs, Date.now(), repairBudgetMs)))
-            : 60_000;
         const res = await runVerifyCommandAsync(verifyCmd, targetRoot, { timeoutMs: verifyTimeoutMs });
         if (res.ok) {
           verifyStatus = "PASS";
@@ -1881,7 +1882,8 @@ server.registerTool(
           }
         }
         if (attempt < maxRepairs) {
-          if (isRepairTimeBudgetExceeded(repairStartedAtMs, Date.now(), repairBudgetMs)) {
+          const remGenMs = getRemainingRepairBudgetMs(repairStartedAtMs, Date.now(), repairBudgetMs);
+          if (remGenMs <= 0) {
             repairTimeBudgetExhausted = true;
             verifyOutput = `${verifyOutput}\n[repair-budget] Cumulative repair time budget (${brainSettings.workflow.maxRepairDurationSec}s) exhausted; stopping repair loop.`.trim();
             break;
@@ -1906,10 +1908,7 @@ server.registerTool(
               "Fix the issue using ===PATCH:=== or ===FILE:=== blocks.",
             ].join("\n\n");
 
-            const repairTimeoutMs = Math.min(
-              timeoutMs,
-              Math.max(1000, getRemainingRepairBudgetMs(repairStartedAtMs, Date.now(), repairBudgetMs))
-            );
+            const repairTimeoutMs = Math.min(timeoutMs, remGenMs);
             const repairStream = await streamOmniRouteCompletion({
               baseUrl,
               apiKey: rawKey,

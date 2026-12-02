@@ -7,6 +7,8 @@ import {
   loadRunnerState,
   parseArgs,
   releaseRunnerLock,
+  resolveCatchOutcome,
+  resolveResumeStartTurn,
   resolveRunnerExitCode,
   runHeadlessLoop,
   RUNNER_EXIT_CODES,
@@ -178,5 +180,47 @@ describe("Phase 45: runner lifecycle, locking, resume, and exit codes", () => {
     });
     expect(cancelExit).toBe(RUNNER_EXIT_CODES.CANCELLED);
     expect(cancelledStates[0]).toEqual({ status: "cancelled", stopReason: "SIGINT" });
+  });
+
+  test("Phase 46 P1 fixes: resume interrupted turn, atomic stale lock reclaim, and signal catch preservation", () => {
+    const baseState: RunnerState = {
+      version: 1,
+      runId: "r1",
+      status: "running",
+      pid: 123,
+      turn: 3,
+      phase: "think",
+      workspace: "/tmp/ws",
+      startedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    expect(resolveResumeStartTurn(baseState)).toBe(3);
+    expect(resolveResumeStartTurn({ ...baseState, phase: "code-apply" })).toBe(3);
+    expect(resolveResumeStartTurn({ ...baseState, phase: "turn-complete" })).toBe(4);
+    expect(resolveResumeStartTurn({ ...baseState, status: "done", phase: "halted" })).toBe(1);
+    expect(resolveResumeStartTurn(null)).toBe(1);
+
+    expect(resolveCatchOutcome(true)).toEqual({ status: "cancelled", exitCode: RUNNER_EXIT_CODES.CANCELLED });
+    expect(resolveCatchOutcome(false)).toEqual({ status: "error", exitCode: RUNNER_EXIT_CODES.ERROR });
+
+    const ws = makeTempDir("runner-stale-atomic");
+    const lockPath = path.join(ws, ".orchestrator", "runner.lock");
+    acquireRunnerLock(lockPath, { pid: 1111, runId: "stale-1", workspace: ws, startedAt: new Date().toISOString() });
+    // Reclaim stale lock and verify no .stale.* temp files remain and subsequent live-PID contender fails closed
+    acquireRunnerLock(
+      lockPath,
+      { pid: 2222, runId: "winner-2", workspace: ws, startedAt: new Date().toISOString() },
+      { isPidAlive: () => false }
+    );
+    expect(fs.readdirSync(path.dirname(lockPath))).toEqual(["runner.lock"]);
+    expect(() =>
+      acquireRunnerLock(
+        lockPath,
+        { pid: 3333, runId: "loser-3", workspace: ws, startedAt: new Date().toISOString() },
+        { isPidAlive: (pid) => pid === 2222 }
+      )
+    ).toThrow(/Active runner lock/i);
+    releaseRunnerLock(lockPath, "winner-2");
+    expect(fs.existsSync(lockPath)).toBe(false);
   });
 });

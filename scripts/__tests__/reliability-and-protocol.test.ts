@@ -210,7 +210,9 @@ describe("Phase 44: async verifyCmd & cumulative repair time budget", () => {
     expect(isRepairTimeBudgetExceeded(1000, 2500, 1000)).toBe(true);
     expect(isRepairTimeBudgetExceeded(1000, 2500, 0)).toBe(false);
     expect(getRemainingRepairBudgetMs(1000, 1400, 1000)).toBe(600);
+    expect(getRemainingRepairBudgetMs(1000, 1800, 1000)).toBe(200);
     expect(getRemainingRepairBudgetMs(1000, 2500, 1000)).toBe(0);
+    expect(Math.min(300_000, getRemainingRepairBudgetMs(1000, 1800, 1000))).toBe(200);
 
     const sc = buildApplyStructuredContent({
       parsedStatus: "NEED_HUMAN",
