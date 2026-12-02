@@ -117,6 +117,8 @@ export interface ParsedApplyResult {
   verifyPassed: boolean;
   appliedCount: number | null;
   appliedFiles: string[];
+  rejectedCount: number;
+  rejectedPaths: string[];
   needHuman: boolean;
   shouldStop: boolean;
   stopReason?: string;
@@ -157,6 +159,14 @@ export function parseApplyResult(
       ? Number(appliedMatch[1])
       : null;
 
+  const rejectedPaths: string[] = Array.isArray(structured?.rejectedPaths)
+    ? structured.rejectedPaths.map((x) => String(x))
+    : [];
+  const rejectedCount =
+    typeof structured?.rejectedCount === "number"
+      ? structured.rejectedCount
+      : rejectedPaths.length;
+
   const effectiveApplied = appliedCount ?? appliedFiles.length;
   const verifyRequested = Boolean(opts?.verifyRequested);
   const unverifiedWithVerifyCmd = verifyRequested && effectiveApplied > 0 && verifyStatus !== "PASS";
@@ -174,6 +184,7 @@ export function parseApplyResult(
 
   let haltReason: string | undefined;
   if (isError) haltReason = "APPLY_TOOL_ERROR";
+  else if (rejectedCount > 0) haltReason = "REJECTED_PATHS";
   else if (verifyStatus === "FAIL") haltReason = "VERIFY_FAILED";
   else if (unverifiedWithVerifyCmd) haltReason = `VERIFY_${verifyStatus}_WITH_VERIFY_CMD`;
   else if (needHuman) haltReason = "NEED_HUMAN";
@@ -192,6 +203,8 @@ export function parseApplyResult(
     verifyPassed,
     appliedCount,
     appliedFiles,
+    rejectedCount,
+    rejectedPaths,
     needHuman,
     shouldStop,
     stopReason: haltReason ?? structuredStopReason,
@@ -212,6 +225,10 @@ export function formatRunnerHandout(opts: {
     r.appliedFiles.length > 0
       ? r.appliedFiles.map((f) => `- \`${f}\``).join("\n")
       : "- None";
+  const rejectedSection =
+    r.rejectedPaths.length > 0
+      ? ["", "## Rejected Paths", ...r.rejectedPaths.map((p) => `- \`${redactSecrets(p)}\``)]
+      : [];
   const excerpt = redactSecrets(r.rawText).split(/\r?\n/).slice(0, 12).join("\n");
 
   return [
@@ -221,11 +238,13 @@ export function formatRunnerHandout(opts: {
     `- **Apply Status**: ${r.parsedStatus}`,
     `- **Tool Error**: ${r.isError ? "yes" : "no"}`,
     `- **Applied Count**: ${r.appliedCount ?? r.appliedFiles.length}`,
+    `- **Rejected Count**: ${r.rejectedCount}`,
     `- **Verify Command**: ${opts.verifyCmd ? `\`${opts.verifyCmd}\`` : "none"}`,
     `- **Verify Status**: ${r.verifyStatus}`,
     "",
     "## Files Created / Modified",
     filesList,
+    ...rejectedSection,
     "",
     "## Apply Output Excerpt",
     "```text",
@@ -461,6 +480,7 @@ export async function runHeadlessLoop(
       const isCleanDone =
         applyParsed.parsedStatus === "DONE" &&
         !applyParsed.isError &&
+        applyParsed.rejectedCount === 0 &&
         applyParsed.verifyStatus !== "FAIL" &&
         !(Boolean(cfg.verifyCmd) && (applyParsed.appliedCount ?? applyParsed.appliedFiles.length) > 0 && applyParsed.verifyStatus !== "PASS");
       const isIntentionalStop =
@@ -589,14 +609,15 @@ async function main() {
     log(`Brain status ready: ${extractTextContent(statusRes).split(/\r?\n/)[0] ?? "ok"}`);
 
     const exitCode = await runHeadlessLoop(cfg, client, schemaMap, { log, persistState });
-    await client.close();
-    process.exit(exitCode);
+    process.exitCode = exitCode;
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     log(`Fatal error: ${message}`);
     persistState({ status: "error", phase: "error", lastError: redactSecrets(message) });
+    process.exitCode = 1;
+  } finally {
     try { await client.close(); } catch {}
-    process.exit(1);
+    try { await transport.close(); } catch {}
   }
 }
 

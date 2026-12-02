@@ -299,7 +299,7 @@ export function renderControlPanelHtml(): string {
   .field { display: flex; flex-direction: column; gap: 4px; }
   .field label { font-size: 12px; color: #cbd5e1; }
   .field small { font-size: 11px; color: var(--muted); }
-  .field input[type="text"], .field input[type="number"], .field select {
+  .field input[type="text"], .field input[type="number"], .field select, .field textarea {
     background: rgba(15, 23, 42, 0.85); border: 1px solid var(--border); border-radius: 7px;
     color: var(--text); padding: 7px 9px; font-size: 12.5px; font-family: var(--mono); width: 100%; box-sizing: border-box;
   }
@@ -578,6 +578,11 @@ export function renderControlPanelHtml(): string {
             </label>
             <small>Automatically push clean verified phase commits on or before consulting.</small>
           </div>
+          <div class="field">
+            <label for="setAllowedWorkspaces">Allowed Workspaces (one path per line)</label>
+            <textarea id="setAllowedWorkspaces" rows="3" placeholder="Leave empty to restrict MCP to current repo root only"></textarea>
+            <small>Additional workspace roots permitted for MCP tools. Empty = current repo root only.</small>
+          </div>
         </div>
 
         <div class="settings-group">
@@ -744,6 +749,10 @@ export function renderControlPanelHtml(): string {
     if (el('setFirstEventTimeout')) el('setFirstEventTimeout').value = String(ex.aistudioFirstEventTimeoutSec !== undefined ? ex.aistudioFirstEventTimeoutSec : 15);
     if (el('setHeartbeatMs')) el('setHeartbeatMs').value = String(ex.mcpProgressHeartbeatMs !== undefined ? ex.mcpProgressHeartbeatMs : 5000);
     if (el('setAutoPush')) el('setAutoPush').checked = wf.autoPushOnPhaseComplete !== false;
+    var sec = s.security || {};
+    if (el('setAllowedWorkspaces')) {
+      el('setAllowedWorkspaces').value = Array.isArray(sec.allowedWorkspaces) ? sec.allowedWorkspaces.join('\\n') : '';
+    }
     window.syncSettingsFormState();
   }
 
@@ -788,6 +797,12 @@ export function renderControlPanelHtml(): string {
         },
         workflow: {
           autoPushOnPhaseComplete: Boolean(el('setAutoPush').checked),
+        },
+        security: {
+          allowedWorkspaces: (el('setAllowedWorkspaces') ? el('setAllowedWorkspaces').value : '')
+            .split(/\\r?\\n/)
+            .map(function (s) { return s.trim(); })
+            .filter(function (s) { return s.length > 0; }),
         },
       };
       var r = await req('/api/settings', 'POST', payload);

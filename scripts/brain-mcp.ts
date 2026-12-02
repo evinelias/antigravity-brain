@@ -886,6 +886,122 @@ interface McpExtraContext {
   }) => Promise<void>;
 }
 
+export interface SseParseResult {
+  text: string;
+  model: string;
+  done: boolean;
+  malformedFrames: number;
+  hasToolCalls: boolean;
+}
+
+export function createSseDeltaParser(
+  defaultModel: string,
+  onWarning?: (msg: string) => void
+) {
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+  let fullText = "";
+  let routedModel = defaultModel;
+  let done = false;
+  let malformedFrames = 0;
+  let hasToolCalls = false;
+
+  const processLine = (line: string) => {
+    if (done) return;
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith(":")) return;
+    if (!trimmed.startsWith("data:")) return;
+    const payloadStr = trimmed.slice(5).trim();
+    if (!payloadStr) return;
+    if (payloadStr === "[DONE]") {
+      done = true;
+      return;
+    }
+    try {
+      const chunk = JSON.parse(payloadStr) as {
+        model?: string;
+        choices?: Array<{
+          delta?: { content?: string; tool_calls?: unknown[] };
+          message?: { content?: string; tool_calls?: unknown[] };
+        }>;
+      };
+      if (typeof chunk.model === "string" && chunk.model.trim().length > 0) {
+        routedModel = chunk.model.trim();
+      }
+      const deltaObj = chunk.choices?.[0]?.delta;
+      const msgObj = chunk.choices?.[0]?.message;
+      if ((Array.isArray(deltaObj?.tool_calls) && deltaObj.tool_calls.length > 0) ||
+          (Array.isArray(msgObj?.tool_calls) && msgObj.tool_calls.length > 0)) {
+        hasToolCalls = true;
+      }
+      const delta = deltaObj?.content ?? msgObj?.content ?? "";
+      if (delta) {
+        fullText += delta;
+      }
+    } catch {
+      malformedFrames += 1;
+      const warn = onWarning ?? ((m: string) => console.error(m));
+      if (malformedFrames <= 3) {
+        warn(`[brain-mcp][sse] Skipped malformed JSON frame: ${payloadStr.slice(0, 120)}`);
+      }
+    }
+  };
+
+  return {
+    push(chunkBytes: Uint8Array): void {
+      if (done) return;
+      buffer += decoder.decode(chunkBytes, { stream: true });
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() ?? "";
+      for (const line of lines) {
+        processLine(line);
+      }
+    },
+    finish(): SseParseResult {
+      buffer += decoder.decode();
+      if (buffer.trim().length > 0) {
+        for (const line of buffer.split(/\r?\n/)) {
+          processLine(line);
+        }
+        buffer = "";
+      }
+      return {
+        text: fullText.trim(),
+        model: routedModel,
+        done,
+        malformedFrames,
+        hasToolCalls,
+      };
+    },
+    getCharCount(): number {
+      return fullText.length;
+    },
+  };
+}
+
+export async function parseSseStream(
+  body: ReadableStream<Uint8Array>,
+  defaultModel: string,
+  onWarning?: (msg: string) => void
+): Promise<SseParseResult> {
+  const reader = body.getReader();
+  const parser = createSseDeltaParser(defaultModel, onWarning);
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value) parser.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const result = parser.finish();
+  if (!result.text && !result.hasToolCalls) {
+    throw new Error(`OmniRoute returned an empty SSE stream from ${defaultModel}.`);
+  }
+  return result;
+}
+
 async function streamOmniRouteCompletion(opts: {
   baseUrl: string;
   apiKey: string;
@@ -919,6 +1035,8 @@ async function streamOmniRouteCompletion(opts: {
     }
   };
 
+  const controller = new AbortController();
+  const timeoutTimer = setTimeout(() => controller.abort(new Error(`Request timed out after ${opts.timeoutMs}ms`)), opts.timeoutMs);
   const heartbeat = setInterval(() => {
     const elapsedSec = Math.round((Date.now() - startedAt) / 1000);
     void emitProgress(`Brain thinking/streaming (${elapsedSec}s elapsed, ${charsReceived} chars)...`);
@@ -937,7 +1055,7 @@ async function streamOmniRouteCompletion(opts: {
         stream: true,
         messages: opts.messages,
       }),
-      signal: AbortSignal.timeout(opts.timeoutMs),
+      signal: controller.signal,
     });
 
     if (!response.ok) {
@@ -964,50 +1082,39 @@ async function streamOmniRouteCompletion(opts: {
         choices?: Array<{ message?: { content?: string } }>;
       };
       const text = payload.choices?.[0]?.message?.content?.trim() || "";
+      if (!text) {
+        throw new Error(`OmniRoute returned an empty non-streaming response from ${opts.model}.`);
+      }
       const routedModel =
         typeof payload.model === "string" && payload.model.trim().length > 0 ? payload.model.trim() : opts.model;
       return { text, model: routedModel, elapsedMs: Date.now() - startedAt };
     }
 
     const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-    let fullText = "";
-    let routedModel = opts.model;
-
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split(/\r?\n/);
-      buffer = lines.pop() ?? "";
-
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed.startsWith("data:")) continue;
-        const payloadStr = trimmed.slice(5).trim();
-        if (!payloadStr || payloadStr === "[DONE]") continue;
-        try {
-          const chunk = JSON.parse(payloadStr) as {
-            model?: string;
-            choices?: Array<{ delta?: { content?: string }; message?: { content?: string } }>;
-          };
-          if (typeof chunk.model === "string" && chunk.model.trim().length > 0) {
-            routedModel = chunk.model.trim();
-          }
-          const delta = chunk.choices?.[0]?.delta?.content ?? chunk.choices?.[0]?.message?.content ?? "";
-          if (delta) {
-            fullText += delta;
-            charsReceived = fullText.length;
-          }
-        } catch {
-          // Ignore malformed/keepalive SSE lines
+    const parser = createSseDeltaParser(opts.model);
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (value) {
+          parser.push(value);
+          charsReceived = parser.getCharCount();
         }
       }
+    } finally {
+      reader.releaseLock();
     }
-
-    return { text: fullText.trim(), model: routedModel, elapsedMs: Date.now() - startedAt };
+    const parsed = parser.finish();
+    if (!parsed.text && !parsed.hasToolCalls) {
+      throw new Error(`OmniRoute returned an empty SSE stream from ${opts.model}.`);
+    }
+    return {
+      text: parsed.text,
+      model: parsed.model,
+      elapsedMs: Date.now() - startedAt,
+    };
   } finally {
+    clearTimeout(timeoutTimer);
     clearInterval(heartbeat);
   }
 }
