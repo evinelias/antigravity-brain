@@ -5,10 +5,10 @@ description: Autonomous worker loop for executing scoped tasks from OmniRoute's 
 
 # Brain Orchestrator Worker Loop
 
-## 3-Agent Roles
-- **Worker (Antigravity IDE)**: inspects code, runs local commands/tests, writes factual `HANDOUT.md`, and dispatches tasks.
+## 3-Agent Roles (External-First, Lightweight Monitor)
+- **Antigravity IDE (Lightweight Dispatcher & Monitor)**: dispatches tasks to `consult_brain` / `consult_brain_apply`, monitors progress/verification output, writes factual `HANDOUT.md`, and commits/pushes verified phases. **Do not** manually explore, read large files, or implement code yourself when Brain Code is available—delegate implementation to `consult_brain_apply` (`protocol: "auto"` / Brain 2.0 tool-calling) and only fall back to native IDE edits if external providers are exhausted or `NEED_HUMAN` is returned.
 - **Brain Think (`consult_brain` → `brain-think`)**: architecture, unbiased audits, task scoping, and **sole authority** over `ORCHESTRATOR_STATUS`.
-- **Brain Code (`consult_brain_apply` → `brain-code`)**: multi-file code generation and `===PATCH:===` / `===FILE:===` edits with `verifyCmd` auto-repair.
+- **Brain Code (`consult_brain_apply` → `brain-code`, Brain 2.0)**: autonomous multi-step coding agent (`read_file`, `apply_patch`, `run_verify`) with transactional backups/rollback and `verifyCmd` auto-repair.
 
 ## Strict Worker Neutrality
 - The worker MUST NEVER ask, nudge, hint, or recommend that the Brain Orchestrator return `DONE`, `CONTINUE`, or `NEED_HUMAN` in either `HANDOUT.md` or the `note` parameter of `consult_brain` / `consult_brain_apply`.
@@ -26,10 +26,10 @@ Follow this strict loop on every autonomous turn (runs until `ORCHESTRATOR_STATU
    - If `.orchestrator/` (`MEMORY.md`, `HANDOUT.md`, `NEXT_TASK.md`) is missing in the active repository, **do not halt**: `consult_brain` auto-bootstraps `.orchestrator/` idempotently.
    - Read `.orchestrator/MEMORY.md` and `.orchestrator/NEXT_TASK.md` to get the current scoped assignment.
 
-2. **Execute & Verify**:
+2. **Execute & Verify (Delegate Heavy Lifting to Brain Code)**:
    - Use `consult_brain` with `model: "brain-think"` for planning, reviews, and architectural decisions.
-   - Use `consult_brain_apply` with `model: "brain-code"`, `verifyCmd`, and `maxRepairAttempts: 2` for code changes (prefer `===PATCH:===` for surgical edits to existing files and `===FILE:===` for new files or full rewrites; optionally pass `protocol: "auto" | "native"` for Brain 2.0 tool-calling mode).
-   - After `consult_brain_apply` succeeds, inspect the returned compact manifest and run any remaining verification checks without reading or rewriting full file bodies.
+   - Use `consult_brain_apply` with `model: "brain-code"`, `protocol: "auto"`, `verifyCmd`, and `maxRepairAttempts: 2` so Brain Code autonomously explores (`read_file`), patches (`apply_patch`), and verifies (`run_verify`) without consuming IDE tokens.
+   - After `consult_brain_apply` returns, inspect its compact manifest / `structuredContent` (`appliedFiles`, `rejectedPaths`, `verifyStatus`, `protocolUsed`, `toolSteps`) and run only minimal final verification if needed.
 
 3. **Write Execution Report**:
    - Write an objective, concise execution report (Status, Files Created/Modified, Verification Outputs, Deviations/Blockers) identically to both `handout.md` and `.orchestrator/HANDOUT.md`.
