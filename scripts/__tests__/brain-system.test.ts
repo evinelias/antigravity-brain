@@ -232,7 +232,7 @@ describe("brain-runner contextFiles, result parsing, and turn limits", () => {
   });
 
   test("parseArgs defaults to finite maxTurns and validates positive integers", () => {
-    const defaults = parseRunnerArgs([]);
+    const defaults = parseRunnerArgs([], DEFAULT_BRAIN_SETTINGS);
     expect(defaults.maxTurns).toBe(DEFAULT_MAX_TURNS);
     expect(defaults.maxTurns).toBeGreaterThan(0);
 
