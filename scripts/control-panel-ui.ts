@@ -1,4 +1,32 @@
+import { DEFAULT_BRAIN_SETTINGS } from "./lib/settings.ts";
+
+export interface ProviderCardVisualState {
+  badgeKind: "ok" | "warn" | "err" | "muted";
+  badgeText: string;
+  muted: boolean;
+}
+
+export function computeProviderCardState(opts: {
+  enabled: boolean;
+  online: boolean;
+  authed: boolean;
+  onlineLabel?: string;
+  unauthLabel?: string;
+}): ProviderCardVisualState {
+  if (!opts.enabled) {
+    return { badgeKind: "muted", badgeText: "Disabled by mode", muted: true };
+  }
+  if (!opts.online) {
+    return { badgeKind: "err", badgeText: "Offline", muted: false };
+  }
+  if (!opts.authed) {
+    return { badgeKind: "warn", badgeText: opts.unauthLabel ?? "Auth Needed", muted: false };
+  }
+  return { badgeKind: "ok", badgeText: opts.onlineLabel ?? "Online", muted: false };
+}
+
 export function renderControlPanelHtml(): string {
+  const defaultSettingsJson = JSON.stringify(DEFAULT_BRAIN_SETTINGS);
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -263,10 +291,33 @@ export function renderControlPanelHtml(): string {
   .toast.show { opacity: 1; transform: translateY(0); }
   .toast.err { border-color: rgba(239, 68, 68, 0.6); color: #fecaca; }
 
+  .pill.muted { color: var(--muted); border-color: rgba(148, 163, 184, 0.25); background: rgba(148, 163, 184, 0.08); }
+  .card.is-muted, .step.is-muted { opacity: 0.55; }
+  .settings-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-top: 12px; }
+  .settings-group { background: rgba(5, 8, 16, 0.52); border: 1px solid var(--border); border-radius: 10px; padding: 12px; display: flex; flex-direction: column; gap: 10px; }
+  .settings-group h4 { margin: 0; font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+  .field { display: flex; flex-direction: column; gap: 4px; }
+  .field label { font-size: 12px; color: #cbd5e1; }
+  .field small { font-size: 11px; color: var(--muted); }
+  .field input[type="text"], .field input[type="number"], .field select {
+    background: rgba(15, 23, 42, 0.85); border: 1px solid var(--border); border-radius: 7px;
+    color: var(--text); padding: 7px 9px; font-size: 12.5px; font-family: var(--mono); width: 100%; box-sizing: border-box;
+  }
+  .limit-row { display: flex; align-items: center; gap: 8px; }
+  .limit-row input[type="number"] { flex: 1; }
+  .check-row { display: flex; align-items: center; gap: 6px; font-size: 12px; color: #cbd5e1; cursor: pointer; user-select: none; }
+  .banner-warn {
+    margin-top: 10px; padding: 9px 12px; border-radius: 8px; font-size: 12px;
+    background: rgba(245, 158, 11, 0.14); border: 1px solid rgba(245, 158, 11, 0.45); color: #fde68a;
+  }
+  .settings-status { font-size: 12px; color: var(--muted); }
+  .settings-status.ok { color: #86efac; }
+  .settings-status.err { color: #fca5a5; }
+
   @media (max-width: 900px) {
     .stepper-track { grid-template-columns: 1fr; }
     .step-conn { transform: rotate(90deg); padding: 0; line-height: 1; }
-    .tel-grid, .cards { grid-template-columns: 1fr; }
+    .tel-grid, .cards, .settings-grid { grid-template-columns: 1fr; }
   }
 </style>
 </head>
@@ -384,6 +435,7 @@ export function renderControlPanelHtml(): string {
           <div class="kv"><span>Priority 2 (Secondary)</span><strong id="routeP2">gemini-4-hydrogen</strong></div>
           <div class="kv"><span>brain-think</span><strong id="routeThink">--</strong></div>
           <div class="kv"><span>brain-code</span><strong id="routeCode">--</strong></div>
+          <div class="kv"><span>brain-combo</span><strong id="routeCombo">--</strong></div>
           <div class="kv"><span>MCP Bridge</span><strong id="telMcp">--</strong></div>
         </div>
         <div class="tel-card">
@@ -401,7 +453,7 @@ export function renderControlPanelHtml(): string {
       </div>
 
       <div class="cards" aria-label="Provider Controls and Diagnostics">
-        <article class="card">
+        <article id="gwCard" class="card">
           <div class="card-head">
             <div>
               <h3>1. Gemini Web / Neon</h3>
@@ -420,7 +472,7 @@ export function renderControlPanelHtml(): string {
           <div id="gwMsg" class="box">Ready. Use Secondary Account B when logging in.</div>
         </article>
 
-        <article class="card">
+        <article id="aiCard" class="card">
           <div class="card-head">
             <div>
               <h3>2. AI Studio Web</h3>
@@ -438,7 +490,7 @@ export function renderControlPanelHtml(): string {
           <div id="aiLog" class="box">Waiting for status telemetry...</div>
         </article>
 
-        <article class="card">
+        <article id="aiCard" class="card">
           <div class="card-head">
             <div>
               <h3>3. OmniRoute &amp; MCP</h3>
@@ -451,6 +503,110 @@ export function renderControlPanelHtml(): string {
           </div>
           <div id="brainOutput" class="box">Click "Test Brain Now" to run a live completion check.</div>
         </article>
+      </div>
+    </div>
+  </details>
+
+  <details id="settingsDetails" class="advanced glass">
+    <summary>
+      <span class="adv-sum-left">
+        <span class="chev" aria-hidden="true">&#9656;</span>
+        <span>Customize &amp; Settings</span>
+      </span>
+      <span id="settingsModePill" class="pill info">Mode: Dual</span>
+    </summary>
+
+    <div class="adv-body">
+      <div class="settings-grid">
+        <div class="settings-group">
+          <h4>Provider Mode &amp; Routing</h4>
+          <div class="field">
+            <label for="setProviderMode">Active Provider Mode</label>
+            <select id="setProviderMode" onchange="syncSettingsFormState()">
+              <option value="dual">Dual (Gemini Web + AI Studio)</option>
+              <option value="web-only">Web Only (Gemini Web for both)</option>
+              <option value="aistudio-only">AI Studio Only (AI Studio for both)</option>
+            </select>
+            <small id="setModeHint">Use Gemini Web and AI Studio simultaneously with automatic fallback.</small>
+          </div>
+          <div class="field">
+            <label for="setThinkPrimary">brain-think Primary (Dual Mode)</label>
+            <select id="setThinkPrimary">
+              <option value="gemini-web">Gemini Web (8083)</option>
+              <option value="aistudio">AI Studio (2048)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="setCodePrimary">brain-code Primary (Dual Mode)</label>
+            <select id="setCodePrimary">
+              <option value="aistudio">AI Studio (2048)</option>
+              <option value="gemini-web">Gemini Web (8083)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="setWebModel">Gemini Web Model ID</label>
+            <input id="setWebModel" type="text" placeholder="gemini-4-neon-thinking" />
+          </div>
+          <div class="field">
+            <label for="setAiModel">AI Studio Model ID</label>
+            <input id="setAiModel" type="text" placeholder="gemini-4-hydrogen" />
+          </div>
+        </div>
+
+        <div class="settings-group">
+          <h4>Retries &amp; Turn Limits</h4>
+          <div class="field">
+            <label for="setMaxRepair">Max Auto-Repair Retries</label>
+            <div class="limit-row">
+              <input id="setMaxRepair" type="number" min="0" step="1" />
+              <label class="check-row"><input id="setRepairUnlimited" type="checkbox" onchange="syncSettingsFormState()" /> Unlimited</label>
+            </div>
+            <small>Verification repair attempts per apply call (0+ or Unlimited).</small>
+          </div>
+          <div class="field">
+            <label for="setMaxTurns">Runner Max Turns</label>
+            <div class="limit-row">
+              <input id="setMaxTurns" type="number" min="1" step="1" />
+              <label class="check-row"><input id="setTurnsUnlimited" type="checkbox" onchange="syncSettingsFormState()" /> Unlimited</label>
+            </div>
+            <small>Headless brain-runner loop cap (1+ or Unlimited).</small>
+          </div>
+          <div class="field">
+            <label for="setAutoPush" class="check-row">
+              <input id="setAutoPush" type="checkbox" />
+              <span>Auto-push verified phase commits to origin</span>
+            </label>
+            <small>Automatically push clean verified phase commits on or before consulting.</small>
+          </div>
+        </div>
+
+        <div class="settings-group">
+          <h4>Timeouts &amp; Heartbeats</h4>
+          <div class="field">
+            <label for="setRequestTimeout">Request Timeout (sec, 30-1800)</label>
+            <input id="setRequestTimeout" type="number" min="30" max="1800" step="10" />
+          </div>
+          <div class="field">
+            <label for="setFirstEventTimeout">AI Studio FIRST_EVENT_TIMEOUT (sec, 5-120)</label>
+            <input id="setFirstEventTimeout" type="number" min="5" max="120" step="1" />
+          </div>
+          <div class="field">
+            <label for="setHeartbeatMs">MCP Progress Heartbeat (ms, 1000-30000)</label>
+            <input id="setHeartbeatMs" type="number" min="1000" max="30000" step="500" />
+          </div>
+        </div>
+      </div>
+
+      <div id="restartBanner" class="banner-warn hidden">
+        <strong>Restart required:</strong> <span id="restartServices"></span> settings changed. Click Stop All and restart the stack to apply env changes.
+      </div>
+
+      <div class="adv-toolbar" style="margin-top: 12px;">
+        <span id="settingsFeedback" class="settings-status">Loaded from .omniroute-data/brain-settings.json</span>
+        <div class="actions">
+          <button type="button" onclick="resetSettings()">Reset to Defaults</button>
+          <button id="btnSaveSettings" type="button" class="btn-primary" onclick="saveSettings()">Save Settings</button>
+        </div>
       </div>
     </div>
   </details>
@@ -526,13 +682,148 @@ export function renderControlPanelHtml(): string {
     }
   }
 
-  async function req(url, method) {
-    var res = await fetch(url, { method: method || 'GET', headers: { 'Accept': 'application/json' } });
+  async function req(url, method, body) {
+    var opts = { method: method || 'GET', headers: { 'Accept': 'application/json' } };
+    if (body !== undefined) {
+      opts.headers['Content-Type'] = 'application/json';
+      opts.body = JSON.stringify(body);
+    }
+    var res = await fetch(url, opts);
     var txt = await res.text();
     var json = null;
     try { json = JSON.parse(txt); } catch (e) {}
     return { ok: res.ok, status: res.status, data: json, text: txt };
   }
+
+  var DEFAULT_SETTINGS = ${defaultSettingsJson};
+
+  window.syncSettingsFormState = function () {
+    var mode = el('setProviderMode') ? el('setProviderMode').value : 'dual';
+    var isDual = mode === 'dual';
+    if (el('setThinkPrimary')) el('setThinkPrimary').disabled = !isDual;
+    if (el('setCodePrimary')) el('setCodePrimary').disabled = !isDual;
+    if (el('setModeHint')) {
+      el('setModeHint').textContent = mode === 'web-only'
+        ? 'Uses Gemini Web (8083) only for both brain-think and brain-code.'
+        : (mode === 'aistudio-only'
+            ? 'Uses AI Studio (2048) only for both brain-think and brain-code.'
+            : 'Uses Gemini Web and AI Studio simultaneously with automatic fallback.');
+    }
+    if (el('setMaxRepair') && el('setRepairUnlimited')) {
+      el('setMaxRepair').disabled = el('setRepairUnlimited').checked;
+    }
+    if (el('setMaxTurns') && el('setTurnsUnlimited')) {
+      el('setMaxTurns').disabled = el('setTurnsUnlimited').checked;
+    }
+    if (el('settingsModePill')) {
+      var label = mode === 'web-only' ? 'Web Only' : (mode === 'aistudio-only' ? 'AI Studio Only' : 'Dual');
+      el('settingsModePill').textContent = 'Mode: ' + label;
+    }
+  };
+
+  function applySettingsToForm(s) {
+    if (!s) return;
+    var r = s.routing || {};
+    var ex = s.execution || {};
+    var wf = s.workflow || {};
+    if (el('setProviderMode')) el('setProviderMode').value = s.providerMode || 'dual';
+    if (el('setThinkPrimary')) el('setThinkPrimary').value = r.thinkPrimary || 'gemini-web';
+    if (el('setCodePrimary')) el('setCodePrimary').value = r.codePrimary || 'aistudio';
+    if (el('setWebModel')) el('setWebModel').value = r.webModel || 'gemini-4-neon-thinking';
+    if (el('setAiModel')) el('setAiModel').value = r.aistudioModel || 'gemini-4-hydrogen';
+
+    var repairUnlim = ex.maxRepairAttempts === 'unlimited';
+    if (el('setRepairUnlimited')) el('setRepairUnlimited').checked = repairUnlim;
+    if (el('setMaxRepair')) el('setMaxRepair').value = repairUnlim ? '2' : String(ex.maxRepairAttempts !== undefined ? ex.maxRepairAttempts : 2);
+
+    var turnsUnlim = ex.runnerMaxTurns === 'unlimited';
+    if (el('setTurnsUnlimited')) el('setTurnsUnlimited').checked = turnsUnlim;
+    if (el('setMaxTurns')) el('setMaxTurns').value = turnsUnlim ? '10' : String(ex.runnerMaxTurns !== undefined ? ex.runnerMaxTurns : 10);
+
+    if (el('setRequestTimeout')) el('setRequestTimeout').value = String(ex.requestTimeoutSec !== undefined ? ex.requestTimeoutSec : 300);
+    if (el('setFirstEventTimeout')) el('setFirstEventTimeout').value = String(ex.aistudioFirstEventTimeoutSec !== undefined ? ex.aistudioFirstEventTimeoutSec : 15);
+    if (el('setHeartbeatMs')) el('setHeartbeatMs').value = String(ex.mcpProgressHeartbeatMs !== undefined ? ex.mcpProgressHeartbeatMs : 5000);
+    if (el('setAutoPush')) el('setAutoPush').checked = wf.autoPushOnPhaseComplete !== false;
+    window.syncSettingsFormState();
+  }
+
+  function setSettingsFeedback(msg, kind) {
+    var fb = el('settingsFeedback');
+    if (!fb) return;
+    fb.textContent = msg;
+    fb.className = 'settings-status' + (kind ? ' ' + kind : '');
+  }
+
+  async function loadSettings() {
+    try {
+      var r = await req('/api/settings', 'GET');
+      if (r.ok && r.data && r.data.settings) {
+        applySettingsToForm(r.data.settings);
+        setSettingsFeedback('Settings synced from server.', '');
+      }
+    } catch (e) {
+      setSettingsFeedback('Could not load settings: ' + (e && e.message ? e.message : e), 'err');
+    }
+  }
+
+  window.saveSettings = async function () {
+    var btn = el('btnSaveSettings');
+    if (btn) btn.disabled = true;
+    setSettingsFeedback('Saving settings...', '');
+    try {
+      var payload = {
+        providerMode: el('setProviderMode').value,
+        routing: {
+          thinkPrimary: el('setThinkPrimary').value,
+          codePrimary: el('setCodePrimary').value,
+          webModel: el('setWebModel').value.trim(),
+          aistudioModel: el('setAiModel').value.trim(),
+        },
+        execution: {
+          maxRepairAttempts: el('setRepairUnlimited').checked ? 'unlimited' : Number(el('setMaxRepair').value),
+          runnerMaxTurns: el('setTurnsUnlimited').checked ? 'unlimited' : Number(el('setMaxTurns').value),
+          requestTimeoutSec: Number(el('setRequestTimeout').value),
+          aistudioFirstEventTimeoutSec: Number(el('setFirstEventTimeout').value),
+          mcpProgressHeartbeatMs: Number(el('setHeartbeatMs').value),
+        },
+        workflow: {
+          autoPushOnPhaseComplete: Boolean(el('setAutoPush').checked),
+        },
+      };
+      var r = await req('/api/settings', 'POST', payload);
+      if (!r.ok || !r.data || r.data.ok === false) {
+        var errMsg = (r.data && r.data.error) || ('HTTP ' + r.status);
+        setSettingsFeedback('Save failed: ' + errMsg, 'err');
+        toast('Save settings failed: ' + errMsg, true);
+        return;
+      }
+      applySettingsToForm(r.data.settings);
+      var restartList = Array.isArray(r.data.restartRequired) ? r.data.restartRequired : [];
+      var banner = el('restartBanner');
+      if (banner) {
+        if (restartList.length > 0) {
+          el('restartServices').textContent = restartList.join(', ');
+          banner.className = 'banner-warn';
+        } else {
+          banner.className = 'banner-warn hidden';
+        }
+      }
+      setSettingsFeedback('Saved' + (r.data.comboSynced ? ' and synced OmniRoute combos.' : '.'), 'ok');
+      toast('Settings saved' + (r.data.comboSynced ? ' & combos synced' : ''));
+      await window.refreshStatus(true);
+    } catch (e) {
+      var msg = e && e.message ? e.message : String(e);
+      setSettingsFeedback('Save error: ' + msg, 'err');
+      toast('Save error: ' + msg, true);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  };
+
+  window.resetSettings = async function () {
+    applySettingsToForm(DEFAULT_SETTINGS);
+    await window.saveSettings();
+  };
 
   window.copyText = async function (val, label) {
     try {
@@ -615,7 +906,7 @@ export function renderControlPanelHtml(): string {
     }
   };
 
-  function updateHero(gwAuth, gwPending, aiAuth, step3Done) {
+  function updateHero(gwAuth, gwPending, aiAuth, step3Done, ep) {
     var banner = el('heroBanner');
     var kicker = el('heroKicker');
     var title = el('heroTitle');
@@ -623,13 +914,15 @@ export function renderControlPanelHtml(): string {
     var btn = el('heroBtn');
     var secBtn = el('heroSecondaryBtn');
     var readyCues = el('heroReadyCues');
+    var gwEnabled = !ep || ep.geminiWeb !== false;
+    var aiEnabled = !ep || ep.aistudio !== false;
 
     banner.className = 'hero glass';
     btn.className = 'btn-hero';
     secBtn.className = 'btn-ghost hidden';
     readyCues.className = 'ready-chips hidden';
 
-    if (!gwAuth && !gwPending) {
+    if (gwEnabled && !gwAuth && !gwPending) {
       kicker.textContent = 'Next Step · 1 of 3';
       title.textContent = 'Step 1: Sign in to Gemini Web';
       helper.textContent = 'Click below to open the local login window and sign in with Secondary Account B.';
@@ -637,7 +930,7 @@ export function renderControlPanelHtml(): string {
       currentHeroAction = function () {
         postAction('/api/login/gemini-web/open', 'Open Google Login', 'gwMsg');
       };
-    } else if (!gwAuth && gwPending) {
+    } else if (gwEnabled && !gwAuth && gwPending) {
       kicker.textContent = 'Next Step · 1b of 3';
       title.textContent = 'Step 1b: Save your Gemini Web session';
       helper.textContent = 'Once you have finished signing in inside the browser window, click Save Session to connect.';
@@ -646,10 +939,10 @@ export function renderControlPanelHtml(): string {
       currentHeroAction = function () {
         postAction('/api/login/gemini-web/capture', 'Save Session & Connect', 'gwMsg');
       };
-    } else if (!aiAuth) {
+    } else if (aiEnabled && !aiAuth) {
       kicker.textContent = 'Next Step · 2 of 3';
       title.textContent = 'Step 2: Connect AI Studio';
-      helper.textContent = 'Enables the secondary brain-code route and automatic fallback.';
+      helper.textContent = 'Enables AI Studio routing (and fallback in dual mode).';
       btn.textContent = 'Login AI Studio';
       currentHeroAction = function () {
         postAction('/api/login/aistudio', 'Connect AI Studio', 'aiLog');
@@ -666,7 +959,10 @@ export function renderControlPanelHtml(): string {
       banner.className = 'hero glass hero-ready';
       kicker.textContent = 'Stack Ready';
       title.textContent = 'All Ready!';
-      helper.textContent = 'Gemini Web, AI Studio, and OmniRoute are online. Start working with your orchestrator:';
+      var modeDesc = (!gwEnabled)
+        ? 'AI Studio and OmniRoute are online.'
+        : (!aiEnabled ? 'Gemini Web and OmniRoute are online.' : 'Gemini Web, AI Studio, and OmniRoute are online.');
+      helper.textContent = modeDesc + ' Start working with your orchestrator:';
       btn.className = 'btn-hero hidden';
       readyCues.className = 'ready-chips';
       currentHeroAction = null;
@@ -702,18 +998,25 @@ export function renderControlPanelHtml(): string {
     var comboOk = Boolean(combo.ready || combo.ok || combo.exists || comboChain.length > 0);
     var mcpOk = Boolean(mcp.ready || mcp.ok || mcp.exists || mcp.synced || d.mcpBridgeReady);
 
-    var allUp = omUp && gwUp && aiUp;
-    var step1Done = gwAuth;
-    var step2Done = aiAuth;
+    var ep = d.enabledProviders || { geminiWeb: !gw.disabled, aistudio: !ai.disabled };
+    var gwEnabled = ep.geminiWeb !== false;
+    var aiEnabled = ep.aistudio !== false;
+
+    var omUp = isUp(om), gwUp = isUp(gw), aiUp = isUp(ai);
+    var activeCount = (omUp ? 1 : 0) + (gwEnabled && gwUp ? 1 : 0) + (aiEnabled && aiUp ? 1 : 0);
+    var expectedCount = 1 + (gwEnabled ? 1 : 0) + (aiEnabled ? 1 : 0);
+    var allUp = omUp && (!gwEnabled || gwUp) && (!aiEnabled || aiUp);
+    var step1Done = !gwEnabled || gwAuth;
+    var step2Done = !aiEnabled || aiAuth;
     var step3Done = omUp && comboOk && mcpOk;
     var allReady = step1Done && step2Done && step3Done;
 
     setPill('overallPill', allReady ? 'ok' : (omUp ? 'warn' : 'err'), allReady ? 'All Ready' : (omUp ? 'Setup Needed' : 'Stack Stopped'));
 
     var latText = d.latencyMs !== undefined && d.latencyMs !== null ? (d.latencyMs + ' ms') : '-- ms';
-    setPill('advSummaryPill', allUp ? 'ok' : (upCount > 0 ? 'warn' : 'err'), upCount + '/3 up · ' + latText);
+    setPill('advSummaryPill', allUp ? 'ok' : (activeCount > 0 ? 'warn' : 'err'), activeCount + '/' + expectedCount + ' up · ' + latText);
 
-    updateHero(gwAuth, gwPending, aiAuth, step3Done);
+    updateHero(gwAuth, gwPending, aiAuth, step3Done, ep);
 
     // 1 -> 2 -> 3 Stepper states
     var s1State = step1Done ? 'done' : 'active';
@@ -723,9 +1026,11 @@ export function renderControlPanelHtml(): string {
     setStepVisual('stepCard1', 'stepNum1', 1, s1State);
     setStepVisual('stepCard2', 'stepNum2', 2, s2State);
     setStepVisual('stepCard3', 'stepNum3', 3, s3State);
+    if (el('stepCard1')) el('stepCard1').classList.toggle('is-muted', !gwEnabled);
+    if (el('stepCard2')) el('stepCard2').classList.toggle('is-muted', !aiEnabled);
 
-    setPill('step1Pill', s1State === 'done' ? 'ok' : 'info', s1State === 'done' ? 'Completed' : (gwPending ? 'Save Session' : 'Current Step'));
-    setPill('step2Pill', s2State === 'done' ? 'ok' : (s2State === 'active' ? 'info' : ''), s2State === 'done' ? 'Completed' : (s2State === 'active' ? 'Current Step' : 'Pending'));
+    setPill('step1Pill', !gwEnabled ? 'muted' : (s1State === 'done' ? 'ok' : 'info'), !gwEnabled ? 'Disabled by mode' : (s1State === 'done' ? 'Completed' : (gwPending ? 'Save Session' : 'Current Step')));
+    setPill('step2Pill', !aiEnabled ? 'muted' : (s2State === 'done' ? 'ok' : (s2State === 'active' ? 'info' : '')), !aiEnabled ? 'Disabled by mode' : (s2State === 'done' ? 'Completed' : (s2State === 'active' ? 'Current Step' : 'Pending')));
     setPill('step3Pill', s3State === 'done' ? 'ok' : (s3State === 'active' ? 'info' : ''), s3State === 'done' ? 'Completed' : (s3State === 'active' ? 'Current Step' : 'Pending'));
 
     var c12 = el('conn12');
@@ -733,15 +1038,15 @@ export function renderControlPanelHtml(): string {
     if (c12) c12.className = 'step-conn' + (step1Done ? ' conn-done' : '');
     if (c23) c23.className = 'step-conn' + (step1Done && step2Done ? ' conn-done' : '');
 
-    setChip('chipGwAuth', gwAuth, 'Gemini Web: ' + (gwAuth ? 'Connected' : (gwPending ? 'Awaiting Save' : 'Login Required')));
-    setChip('chipAiAuth', aiAuth, 'AI Studio: ' + (aiAuth ? 'Connected' : 'Login Required'));
+    setChip('chipGwAuth', !gwEnabled || gwAuth, 'Gemini Web: ' + (!gwEnabled ? 'Disabled by mode' : (gwAuth ? 'Connected' : (gwPending ? 'Awaiting Save' : 'Login Required'))));
+    setChip('chipAiAuth', !aiEnabled || aiAuth, 'AI Studio: ' + (!aiEnabled ? 'Disabled by mode' : (aiAuth ? 'Connected' : 'Login Required')));
     setChip('chipCombo', comboOk, 'brain-combo: ' + (comboOk ? 'Ready' : 'Not Synced'));
     setChip('chipMcp', mcpOk, 'mcp-bridge.json: ' + (mcpOk ? 'Synced' : 'Missing'));
 
     // Advanced & Telemetry updates (always live even when collapsed)
     setChip('chipOm', omUp, 'OmniRoute :20128 ' + (omUp ? 'OK' : 'DOWN'));
-    setChip('chipGw', gwUp, 'Gemini Web :8083 ' + (gwUp ? 'OK' : 'DOWN'));
-    setChip('chipAi', aiUp, 'AIStudio :2048 ' + (aiUp ? 'OK' : 'DOWN'));
+    setChip('chipGw', !gwEnabled || gwUp, 'Gemini Web :8083 ' + (!gwEnabled ? 'DISABLED' : (gwUp ? 'OK' : 'DOWN')));
+    setChip('chipAi', !aiEnabled || aiUp, 'AIStudio :2048 ' + (!aiEnabled ? 'DISABLED' : (aiUp ? 'OK' : 'DOWN')));
 
     setPill('cacheBadge', d.cached ? 'info' : 'ok', d.cached ? 'CACHED' : 'FRESH');
     el('latencyBadge').textContent = 'latency: ' + pick(d.latencyMs, '--') + ' ms';
@@ -765,6 +1070,7 @@ export function renderControlPanelHtml(): string {
     };
     el('routeThink').textContent = formatRoute(rs.brainThink, omTel.brainThinkChain);
     el('routeCode').textContent = formatRoute(rs.brainCode, omTel.brainCodeChain);
+    if (el('routeCombo')) el('routeCombo').textContent = chainArr.length > 0 ? chainArr.join(' -> ') : '--';
     el('telMcp').textContent = mcpOk ? 'Synced' : 'Missing';
 
     var gwTel = tel.geminiWeb && typeof tel.geminiWeb === 'object' ? tel.geminiWeb : {};
@@ -779,12 +1085,14 @@ export function renderControlPanelHtml(): string {
     el('telAiTimeout').textContent = aiTimeout + ' s';
     el('telOmReq').textContent = pick(omStats.totalRequests, 0) + ' / ' + pick(omStats.last10Minutes, 0);
 
-    setPill('gwPill', gwUp ? (gwAuth ? 'ok' : 'warn') : 'err', gwUp ? (gwAuth ? 'Online' : 'No Session') : 'Offline');
+    if (el('gwCard')) el('gwCard').classList.toggle('is-muted', !gwEnabled);
+    setPill('gwPill', !gwEnabled ? 'muted' : (gwUp ? (gwAuth ? 'ok' : 'warn') : 'err'), !gwEnabled ? 'Disabled by mode' : (gwUp ? (gwAuth ? 'Online' : 'No Session') : 'Offline'));
     el('gwCookies').textContent = String(gwCookies);
     el('gwModels').textContent = String(gwModels);
     if (gw.message) el('gwMsg').textContent = gw.message;
 
-    setPill('aiPill', aiUp ? (aiAuth ? 'ok' : 'warn') : 'err', aiUp ? (aiAuth ? 'Online' : 'Auth Needed') : 'Offline');
+    if (el('aiCard')) el('aiCard').classList.toggle('is-muted', !aiEnabled);
+    setPill('aiPill', !aiEnabled ? 'muted' : (aiUp ? (aiAuth ? 'ok' : 'warn') : 'err'), !aiEnabled ? 'Disabled by mode' : (aiUp ? (aiAuth ? 'Online' : 'Auth Needed') : 'Offline'));
     el('aiModels').textContent = String(aiModels);
     el('aiTimeout').textContent = aiTimeout + 's';
     var aiLogs = ai.logs || ai.recentLogs || ai.log;
@@ -794,6 +1102,7 @@ export function renderControlPanelHtml(): string {
     el('omChain').textContent = chainArr.join(' -> ');
   }
 
+  loadSettings();
   refreshStatus(false);
   setInterval(function () { if (!document.hidden) refreshStatus(false); }, 6000);
 })();

@@ -17,6 +17,7 @@ import {
   parseArgs as parseRunnerArgs,
 } from "../brain-runner.ts";
 import { computeComboRoutingState } from "../control-panel.ts";
+import { computeProviderCardState, renderControlPanelHtml } from "../control-panel-ui.ts";
 import { exeName, resolveProviderBinary } from "../lib/platform.ts";
 import {
   DEFAULT_BRAIN_SETTINGS,
@@ -376,5 +377,49 @@ describe("centralized settings & provider modes", () => {
     const cfg = parseRunnerArgs(["--max-turns", "unlimited", "--max-repair", "unlimited"]);
     expect(cfg.maxTurns).toBe("unlimited");
     expect(cfg.maxRepair).toBe("unlimited");
+  });
+});
+
+describe("control-panel UI & mode-aware helpers", () => {
+  test("renderControlPanelHtml exposes settings controls, modes, and valid client JS", () => {
+    const html = renderControlPanelHtml();
+    expect(html).toContain("/api/settings");
+    expect(html).toContain("/api/status");
+    expect(html).toContain("web-only");
+    expect(html).toContain("aistudio-only");
+    expect(html).toContain("dual");
+    expect(html).toContain("setRepairUnlimited");
+    expect(html).toContain("setTurnsUnlimited");
+    expect(html).toContain("restartBanner");
+    expect(html).toContain("Disabled by mode");
+
+    const scriptMatches = Array.from(html.matchAll(/<script>([\s\S]*?)<\/script>/gi));
+    expect(scriptMatches.length).toBeGreaterThan(0);
+    for (const match of scriptMatches) {
+      expect(() => new Function(match[1])).not.toThrow();
+    }
+  });
+
+  test("computeProviderCardState maps disabled, offline, unauth, and online states", () => {
+    expect(computeProviderCardState({ enabled: false, online: false, authed: false })).toEqual({
+      badgeKind: "muted",
+      badgeText: "Disabled by mode",
+      muted: true,
+    });
+    expect(computeProviderCardState({ enabled: true, online: false, authed: false })).toEqual({
+      badgeKind: "err",
+      badgeText: "Offline",
+      muted: false,
+    });
+    expect(computeProviderCardState({ enabled: true, online: true, authed: false })).toEqual({
+      badgeKind: "warn",
+      badgeText: "Auth Needed",
+      muted: false,
+    });
+    expect(computeProviderCardState({ enabled: true, online: true, authed: true })).toEqual({
+      badgeKind: "ok",
+      badgeText: "Online",
+      muted: false,
+    });
   });
 });
