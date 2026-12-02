@@ -412,5 +412,46 @@ describe("Phase 45: runner lifecycle, locking, resume, and exit codes", () => {
     });
     expect(fs.readFileSync(path.join(ws, "handout.md"), "utf8")).toBe("# Manual User Handout\nDo not overwrite.\n");
     expect(fs.readFileSync(path.join(ws, ".orchestrator", "HANDOUT.md"), "utf8")).toContain("src/a.ts");
+
+    // Phase 50 P1: explicit false readiness flag rejects even when model is listed in models, and missing models fails closed
+    expect(
+      validateBrainStatusReadiness({
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              ok: true,
+              apiKeyConfigured: true,
+              brainThinkReady: false,
+              brainCodeReady: true,
+              models: ["brain-think", "brain-code"],
+            }),
+          },
+        ],
+      }).ok
+    ).toBe(false);
+
+    expect(
+      validateBrainStatusReadiness({
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              ok: true,
+              apiKeyConfigured: true,
+              brainThinkReady: true,
+              brainCodeReady: false,
+              models: ["brain-think", "brain-code"],
+            }),
+          },
+        ],
+      }).ok
+    ).toBe(false);
+
+    expect(
+      validateBrainStatusReadiness({
+        content: [{ type: "text", text: JSON.stringify({ ok: true, apiKeyConfigured: true }) }],
+      }).ok
+    ).toBe(false);
   });
 });

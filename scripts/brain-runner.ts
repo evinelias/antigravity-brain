@@ -809,21 +809,30 @@ export function validateBrainStatusReadiness(
   if (parsed.apiKeyConfigured !== true) {
     return { ok: false, reason: "OmniRoute API key is not configured (apiKeyConfigured=false)" };
   }
-  const models = Array.isArray(parsed.models)
-    ? parsed.models.filter((m): m is string => typeof m === "string")
-    : null;
-  if (models) {
-    const think = opts?.thinkModel ?? "brain-think";
-    const code = opts?.codeModel ?? "brain-code";
-    if (think === "brain-think" && parsed.brainThinkReady === false && !models.includes("brain-think")) {
-      return { ok: false, reason: "Required model 'brain-think' is unavailable in OmniRoute" };
-    }
-    if (code === "brain-code" && parsed.brainCodeReady === false && !models.includes("brain-code")) {
-      return { ok: false, reason: "Required model 'brain-code' is unavailable in OmniRoute" };
-    }
-    if (opts?.requireReview && !models.includes("brain-review")) {
-      return { ok: false, reason: "Required review model 'brain-review' is unavailable in OmniRoute" };
-    }
+
+  const think = opts?.thinkModel ?? "brain-think";
+  const code = opts?.codeModel ?? "brain-code";
+
+  if (think === "brain-think" && parsed.brainThinkReady === false) {
+    return { ok: false, reason: "Required model 'brain-think' is marked not ready (brainThinkReady=false)" };
+  }
+  if (code === "brain-code" && parsed.brainCodeReady === false) {
+    return { ok: false, reason: "Required model 'brain-code' is marked not ready (brainCodeReady=false)" };
+  }
+
+  if (!Array.isArray(parsed.models)) {
+    return { ok: false, reason: "OmniRoute status response missing models catalog" };
+  }
+  const models = parsed.models.filter((m): m is string => typeof m === "string");
+
+  if (!models.includes(think) && !(think === "brain-think" && parsed.brainThinkReady === true)) {
+    return { ok: false, reason: `Required model '${think}' is unavailable in OmniRoute` };
+  }
+  if (!models.includes(code) && !(code === "brain-code" && parsed.brainCodeReady === true)) {
+    return { ok: false, reason: `Required model '${code}' is unavailable in OmniRoute` };
+  }
+  if (opts?.requireReview && !models.includes("brain-review")) {
+    return { ok: false, reason: "Required review model 'brain-review' is unavailable in OmniRoute" };
   }
   return { ok: true };
 }
