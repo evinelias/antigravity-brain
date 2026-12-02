@@ -511,36 +511,45 @@ function extractStrictJsonVerdicts(markdown: string): string[] {
 
 function stripCodeFences(markdown: string): string {
   const out: string[] = [];
-  let inFence = false;
+  let activeFence: { char: "`" | "~"; len: number } | null = null;
   for (const line of markdown.split(/\r?\n/)) {
-    if (/^\s*```/.test(line)) {
-      inFence = !inFence;
+    const trimmed = line.trim();
+    if (activeFence) {
+      const closeMatch = trimmed.match(/^(`{3,}|~{3,})\s*$/);
+      if (
+        closeMatch &&
+        closeMatch[1][0] === activeFence.char &&
+        closeMatch[1].length >= activeFence.len
+      ) {
+        activeFence = null;
+      }
       continue;
     }
-    if (!inFence) {
-      out.push(line);
+    const openMatch = trimmed.match(/^(`{3,}|~{3,})(.*)$/);
+    if (openMatch) {
+      const char = openMatch[1][0] as "`" | "~";
+      const info = openMatch[2] ?? "";
+      if (char === "`" && info.includes("`")) {
+        out.push(line);
+        continue;
+      }
+      activeFence = { char, len: openMatch[1].length };
+      continue;
     }
+    out.push(line);
   }
   return out.join("\n");
 }
 
 function parseStrictVerdict(markdown: string): string {
   const matchedVerdicts = new Set<string>();
-  const lines = markdown.split(/\r?\n/);
-  let inCodeFence = false;
+  const lines = stripCodeFences(markdown).split(/\r?\n/);
   let inVerdictSection = false;
   let inBatchSection = false;
   let hasNegatedVerdict = false;
 
   for (const line of lines) {
     const trimmed = line.trim();
-    if (/^```/.test(trimmed)) {
-      inCodeFence = !inCodeFence;
-      continue;
-    }
-    if (inCodeFence) {
-      continue;
-    }
 
     if (/^###\s+Batch\s+\d+\/\d+\b/i.test(trimmed)) {
       inBatchSection = true;

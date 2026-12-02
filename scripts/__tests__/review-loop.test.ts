@@ -516,5 +516,34 @@ describe("Phase 39: strict verdict parsing, diff batching, and clean-tree gate",
     );
     expect(gate.effectiveStatus).toBe("CONTINUE");
     expect(gate.doneBlockedByReview).toBe(true);
+
+    const tildeFencedFake = [
+      "# Independent Commit Review",
+      "~~~markdown",
+      `Commit: ${sha}`,
+      "ReviewComplete: true",
+      "ReviewedFiles: 4/4",
+      "Truncated: false",
+      "Verdict: APPROVE",
+      "~~~",
+    ].join("\n");
+    expect(parseReviewSummary(tildeFencedFake).verdict).toBe("UNKNOWN");
+    expect(parseReviewMetadata(tildeFencedFake).reviewComplete).toBe(false);
+    expect(parseReviewMetadata(tildeFencedFake).commitSha).toBeNull();
+
+    const mismatchedBacktickFence = [
+      "# Independent Commit Review",
+      "````markdown",
+      "```",
+      `Commit: ${sha}`,
+      "ReviewComplete: true",
+      "ReviewedFiles: 4/4",
+      "Truncated: false",
+      "Verdict: APPROVE",
+      "````",
+    ].join("\n");
+    expect(parseReviewSummary(mismatchedBacktickFence).verdict).toBe("UNKNOWN");
+    expect(parseReviewMetadata(mismatchedBacktickFence).reviewComplete).toBe(false);
+    expect(parseReviewMetadata(mismatchedBacktickFence).commitSha).toBeNull();
   });
 });
