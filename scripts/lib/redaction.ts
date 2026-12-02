@@ -25,7 +25,7 @@ export const DEFAULT_REDACTION_PATTERNS: readonly RedactionRule[] = [
   },
   {
     name: "bearer-token-standalone",
-    pattern: /(\bBearer\s+)[A-Za-z0-9._\-]+/gi,
+    pattern: /(\bBearer\s+)[A-Za-z0-9._~+/=-]+/gi,
     replacement: "$1[REDACTED]",
   },
   {
@@ -74,7 +74,11 @@ export const DEFAULT_REDACTION_PATTERNS: readonly RedactionRule[] = [
 
 function isSafeRedactionRegex(pattern: string): boolean {
   // Reject nested quantifiers such as (a+)+, (\w*)*, (?:a+){2,} that can cause catastrophic backtracking
-  return !/\([^)]*(?:\+|\*|\{\d+,\d*\})[^)]*\)\s*(?:\+|\*|\?|\{\d+)/.test(pattern);
+  return (
+    !/\([^)]*(?:\+|\*|\{\d+,\d*\})[^)]*\)\s*(?:\+|\*|\?|\{\d+)/.test(pattern) &&
+    !/\([^)]*\|[^)]*\)\s*(?:\+|\*|\?|\{\d+)/.test(pattern) &&
+    !/\\[1-9]/.test(pattern)
+  );
 }
 
 export function compileRedactionPatterns(customPatterns?: readonly string[]): RegExp[] {

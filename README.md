@@ -99,6 +99,7 @@ Use the sidebar in the Control Panel (`http://127.0.0.1:20129`) to switch betwee
 ## Security & Privacy
 
 - All services bind strictly to **`127.0.0.1`** (never `0.0.0.0`).
+- **Verification & Trust Boundaries**: `verifyCmd` executes shell-free (`shell: false`) via `parseVerifyCommandArgv`, `security.allowedWorkspaces` restricts MCP workspace access, `workflow.maxRepairDurationSec` bounds autonomous repair loops (`30–3600`s, default `600`s), and `security.redactionPatterns` supports custom secret-redaction regexes with ReDoS safety filtering.
 - `.env*`, `.*-data/`, `.tmp-runtime/`, `.orchestrator/history/`, and local binaries under `tools/` are excluded in `.gitignore`.
 - `mcp_config.json` contains **zero raw secrets**—tokens are auto-provisioned locally in `.omniroute-data/mcp-bridge.json`.
 

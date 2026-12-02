@@ -36,6 +36,8 @@ describe("Phase 35: extractProviderQuotas", () => {
       cookieCount: 2,
       modelCount: 22,
     });
+    expect(res.quotaScope).toBe("provider-session");
+    expect(res.fallbackPoolNote).toContain("same-account fallback");
 
     expect(res.codex).toEqual({
       connected: true,

@@ -25,7 +25,7 @@ Every autonomous turn enforces strict separation of responsibilities across four
 
 ## Unanimous DONE Termination Rule
 - A phase or task is **NOT** complete after Hydrogen writes code or tests pass alone.
-- `brainSettings.review.enabled` is the single source of truth for review gating (default `false` for fresh installs without Codex OAuth; toggleable in Control Panel `#settings` or `.omniroute-data/brain-settings.json`):
+- `brainSettings.review.enabled` in `.omniroute-data/brain-settings.json` is the **single source of truth** for review gating (default `false` for fresh installs without Codex OAuth; toggleable in Control Panel `#settings` or `.omniroute-data/brain-settings.json`). Passing `includeReview: false` to `consult_brain` cannot bypass review enforcement when `review.enabled` is `true`:
   - **When `review.enabled` is `true`**, post-commit `review_commit` and the unanimous `DONE` gate are **mandatory and fail-closed**: `ORCHESTRATOR_STATUS: DONE` is only accepted when the working tree is clean, `REVIEW.md` matches `HEAD` with `ReviewComplete: true`, `Truncated: false`, verdict `APPROVE` or `APPROVE_WITH_NOTES`, and `0` real `P0`/`P1` findings.
   - **When `review.enabled` is `false`**, `review_commit` is skipped (`SKIPPED`) unless `force: true` is passed, and Neon (`brain-think`) alone determines `ORCHESTRATOR_STATUS: DONE`.
 - If ChatGPT review raises any valid `P0` or `P1` finding, Neon must emit `ORCHESTRATOR_STATUS: CONTINUE` with a scoped fix prompt in `.orchestrator/NEXT_TASK.md` for Hydrogen, followed by a fresh commit, push, and `review_commit` cycle.

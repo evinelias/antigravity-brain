@@ -160,7 +160,10 @@ describe("web-only routing, restart detection, and circuit breaker", () => {
 
     const t0 = Date.now();
     const longInput = "a".repeat(5000) + "!";
-    expect(redactSensitiveOutput(longInput, ["(a+)+$"])).toBe(longInput);
+    expect(redactSensitiveOutput(longInput, ["(a+)+$", "(a|aa)+$", "(a)\\1+"])).toBe(longInput);
     expect(Date.now() - t0).toBeLessThan(200);
+
+    // Phase 54 P1: RFC 6750 Bearer characters (+, /, ~, =)
+    expect(redactSensitiveOutput("Bearer abc/secret+XYZ~1==")).toBe("Bearer [REDACTED]");
   });
 });

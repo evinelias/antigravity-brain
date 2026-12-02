@@ -782,6 +782,9 @@ export interface CodexQuotaSummary {
 export interface ProviderQuotasSummary {
   geminiWeb: GeminiWebQuotaSummary;
   codex: CodexQuotaSummary;
+  /** Additive telemetry metadata clarifying provider/session vs same-account fallback pool accounting. */
+  quotaScope?: string;
+  fallbackPoolNote?: string;
 }
 
 function safeNonNegNum(val: unknown): number {
@@ -896,6 +899,9 @@ export function extractProviderQuotas(inputs: {
       reviewRequests,
       reviewCostUsd,
     },
+    quotaScope: "provider-session",
+    fallbackPoolNote:
+      "Gemini Web telemetry reflects session/proxy rate limits; same-account fallback models share the underlying account quota pool.",
   };
 }
 
