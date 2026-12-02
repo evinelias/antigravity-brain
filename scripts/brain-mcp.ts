@@ -909,22 +909,32 @@ export async function deduplicateAndBudgetContextFiles(opts: {
   for (const rel of dedupedContextFiles) {
     const safePath = resolveSafeWorkspaceReadPath(opts.targetRoot, rel);
     const content = await readFn(safePath);
+    const header = `## CONTEXT FILE: ${rel}\n`;
+    const fullSection = `${header}${content}`;
     const remaining = maxChars - usedChars;
-    if (remaining <= 80) {
+    if (remaining <= 0) {
       omittedPaths.push(rel);
-      sections.push(`## CONTEXT FILE: ${rel}\n[context omitted: budget exceeded]`);
       continue;
     }
-    if (content.length <= remaining) {
-      usedChars += content.length;
-      sections.push(`## CONTEXT FILE: ${rel}\n${content}`);
+    if (fullSection.length <= remaining) {
+      usedChars += fullSection.length;
+      sections.push(fullSection);
     } else {
-      const marker = `\n\n[context truncated: budget exceeded (${content.length} chars > ${remaining} remaining)]`;
-      const keep = Math.max(0, remaining - marker.length);
-      const bounded = keep > 0 ? `${content.slice(0, keep)}${marker}` : `[context omitted: budget exceeded]`;
-      usedChars += bounded.length;
-      omittedPaths.push(rel);
-      sections.push(`## CONTEXT FILE: ${rel}\n${bounded}`);
+      const omitLine = `${header}[context omitted: budget exceeded]`;
+      const truncMarker = `\n[context truncated: budget exceeded]`;
+      if (remaining >= header.length + truncMarker.length + 1) {
+        const keepContent = remaining - header.length - truncMarker.length;
+        const bounded = `${header}${content.slice(0, keepContent)}${truncMarker}`;
+        usedChars += bounded.length;
+        omittedPaths.push(rel);
+        sections.push(bounded);
+      } else if (remaining >= omitLine.length) {
+        usedChars += omitLine.length;
+        omittedPaths.push(rel);
+        sections.push(omitLine);
+      } else {
+        omittedPaths.push(rel);
+      }
     }
   }
 

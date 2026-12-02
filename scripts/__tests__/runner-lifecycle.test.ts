@@ -13,6 +13,8 @@ import {
   runHeadlessLoop,
   RUNNER_EXIT_CODES,
   saveRunnerStateAtomic,
+  validateBrainStatusReadiness,
+  writeRunnerHandout,
   type McpClientLike,
   type RunnerState,
 } from "../brain-runner.ts";
@@ -334,5 +336,81 @@ describe("Phase 45: runner lifecycle, locking, resume, and exit codes", () => {
     expect(winner.pid).toBe(5555);
     expect(winner.runId).toBe("contender-5555");
     releaseRunnerLock(lockPath, "contender-5555");
+  });
+
+  test("Phase 49: validateBrainStatusReadiness enforces readiness and writeRunnerHandout preserves manual root handout.md", () => {
+    expect(
+      validateBrainStatusReadiness({
+        content: [{ type: "text", text: JSON.stringify({ ok: false, httpStatus: 503 }) }],
+      }).ok
+    ).toBe(false);
+
+    expect(
+      validateBrainStatusReadiness({
+        content: [{ type: "text", text: JSON.stringify({ ok: true, apiKeyConfigured: false }) }],
+      }).ok
+    ).toBe(false);
+
+    expect(
+      validateBrainStatusReadiness(
+        {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                ok: true,
+                apiKeyConfigured: true,
+                brainThinkReady: true,
+                brainCodeReady: true,
+                models: ["brain-think", "brain-code"],
+              }),
+            },
+          ],
+        },
+        { requireReview: true }
+      ).ok
+    ).toBe(false);
+
+    expect(
+      validateBrainStatusReadiness(
+        {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                ok: true,
+                apiKeyConfigured: true,
+                brainThinkReady: true,
+                brainCodeReady: true,
+                models: ["brain-think", "brain-code", "brain-review"],
+              }),
+            },
+          ],
+        },
+        { requireReview: true }
+      )
+    ).toEqual({ ok: true });
+
+    const ws = makeTempDir("runner-handout-preserve");
+    fs.writeFileSync(path.join(ws, "handout.md"), "# Manual User Handout\nDo not overwrite.\n", "utf8");
+    writeRunnerHandout(ws, {
+      turn: 1,
+      applyResult: {
+        appliedFiles: ["src/a.ts"],
+        rejectedPaths: [],
+        rejectedCount: 0,
+        verifyStatus: "PASS",
+        parsedStatus: "DONE",
+        needHuman: false,
+        shouldStop: true,
+        stopReason: "status_done",
+        isError: false,
+        cleanDone: true,
+        haltReason: "DONE",
+        rawText: "Status: DONE",
+      },
+    });
+    expect(fs.readFileSync(path.join(ws, "handout.md"), "utf8")).toBe("# Manual User Handout\nDo not overwrite.\n");
+    expect(fs.readFileSync(path.join(ws, ".orchestrator", "HANDOUT.md"), "utf8")).toContain("src/a.ts");
   });
 });

@@ -248,5 +248,21 @@ describe("Phase 44: async verifyCmd & cumulative repair time budget", () => {
     expect(res.sections[1]).toContain("[context truncated: budget exceeded");
     expect(res.omittedPaths).toEqual(["large.ts"]);
     expect(res.totalChars).toBeLessThanOrEqual(220);
+
+    // Phase 49 P1: many small files still stay strictly within maxContextChars including headers & markers
+    const manyFiles: string[] = [];
+    for (let i = 0; i < 15; i++) {
+      const f = `m${i}.ts`;
+      fs.writeFileSync(path.join(ws, f), `export const x${i} = ${i};\n`, "utf8");
+      manyFiles.push(f);
+    }
+    const manyRes = await deduplicateAndBudgetContextFiles({
+      targetRoot: ws,
+      contextFiles: manyFiles,
+      maxContextChars: 240,
+    });
+    const renderedTotal = manyRes.sections.reduce((acc, s) => acc + s.length, 0);
+    expect(manyRes.totalChars).toBe(renderedTotal);
+    expect(renderedTotal).toBeLessThanOrEqual(240);
   });
 });

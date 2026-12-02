@@ -514,11 +514,6 @@ export function writeRunnerHandout(
   const handoutPath = path.join(orchDir, "HANDOUT.md");
   fs.writeFileSync(handoutPath, content, "utf8");
 
-  const rootHandout = path.join(workspace, "handout.md");
-  if (fs.existsSync(rootHandout)) {
-    fs.writeFileSync(rootHandout, content, "utf8");
-  }
-
   const stamp = (opts.timestamp ?? new Date().toISOString()).replace(/[:.]/g, "-");
   const historyPath = path.join(orchDir, "history", `${stamp}-runner-turn-${opts.turn}-HANDOUT.md`);
   fs.writeFileSync(historyPath, content, "utf8");
@@ -792,6 +787,45 @@ export async function ensureHeadReviewBeforeDone(
     invokedReview: true,
     reviewBlockedByFindings: /verdict|findings/i.test(finalReason),
   };
+}
+
+export function validateBrainStatusReadiness(
+  statusRes: unknown,
+  opts?: { thinkModel?: string; codeModel?: string; requireReview?: boolean }
+): { ok: boolean; reason?: string } {
+  const raw = extractTextContent(statusRes);
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = JSON.parse(raw) as Record<string, unknown>;
+  } catch {
+    return { ok: false, reason: "check_brain_status returned non-JSON response" };
+  }
+  if (parsed.ok !== true) {
+    return {
+      ok: false,
+      reason: `OmniRoute not ready (ok=${String(parsed.ok)}, httpStatus=${String(parsed.httpStatus ?? "null")})`,
+    };
+  }
+  if (parsed.apiKeyConfigured !== true) {
+    return { ok: false, reason: "OmniRoute API key is not configured (apiKeyConfigured=false)" };
+  }
+  const models = Array.isArray(parsed.models)
+    ? parsed.models.filter((m): m is string => typeof m === "string")
+    : null;
+  if (models) {
+    const think = opts?.thinkModel ?? "brain-think";
+    const code = opts?.codeModel ?? "brain-code";
+    if (think === "brain-think" && parsed.brainThinkReady === false && !models.includes("brain-think")) {
+      return { ok: false, reason: "Required model 'brain-think' is unavailable in OmniRoute" };
+    }
+    if (code === "brain-code" && parsed.brainCodeReady === false && !models.includes("brain-code")) {
+      return { ok: false, reason: "Required model 'brain-code' is unavailable in OmniRoute" };
+    }
+    if (opts?.requireReview && !models.includes("brain-review")) {
+      return { ok: false, reason: "Required review model 'brain-review' is unavailable in OmniRoute" };
+    }
+  }
+  return { ok: true };
 }
 
 export async function runHeadlessLoop(
@@ -1163,6 +1197,19 @@ async function main() {
       name: "check_brain_status",
       arguments: pickArgs(schemaMap.get("check_brain_status"), { workspaceRoot: cfg.workspace, workspace: cfg.workspace }),
     });
+    const brainSettings = loadBrainSettings(path.resolve(import.meta.dir, ".."));
+    const readiness = validateBrainStatusReadiness(statusRes, {
+      thinkModel: cfg.thinkModel,
+      codeModel: cfg.codeModel,
+      requireReview: brainSettings.review.enabled,
+    });
+    if (!readiness.ok) {
+      const msg = `Brain readiness check failed: ${readiness.reason}`;
+      log(msg);
+      persistState({ status: "error", phase: "preflight", lastError: redactSecrets(msg) });
+      process.exitCode = RUNNER_EXIT_CODES.ERROR;
+      return;
+    }
     log(`Brain status ready: ${extractTextContent(statusRes).split(/\r?\n/)[0] ?? "ok"}`);
 
     const exitCode = await runHeadlessLoop(cfg, client, schemaMap, {

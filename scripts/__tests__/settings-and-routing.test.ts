@@ -102,6 +102,7 @@ describe("web-only routing, restart detection, and circuit breaker", () => {
   });
 
   test("Phase 44: workflow.maxRepairDurationSec default, persistence, and clamping", () => {
+    expect(DEFAULT_BRAIN_SETTINGS.workflow.autoPushOnPhaseComplete).toBe(false);
     expect(DEFAULT_BRAIN_SETTINGS.workflow.maxRepairDurationSec).toBe(600);
     expect(normalizeBrainSettings({ workflow: { maxRepairDurationSec: 5 } }).workflow.maxRepairDurationSec).toBe(30);
     expect(normalizeBrainSettings({ workflow: { maxRepairDurationSec: 99999 } }).workflow.maxRepairDurationSec).toBe(3600);

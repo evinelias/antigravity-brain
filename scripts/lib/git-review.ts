@@ -270,7 +270,6 @@ export function collectCommitReviewBatches(
     sha,
     "--",
     ".",
-    ...(excludeLockfiles ? [":(exclude)*.min.js", ":(exclude)*.min.css"] : []),
   ];
   const filesRes = runGit(workspaceRoot, listArgs);
   if (!filesRes.ok) {
@@ -310,14 +309,22 @@ export function collectCommitReviewBatches(
       if (!rawDiffRes.ok) {
         throw new Error(`Failed to extract lockfile summary for '${file}' in ${shortSha}: ${rawDiffRes.stderr}`);
       }
-      const lockMax = Math.min(2500, Math.floor(maxDiffChars * 0.4));
+      const header = `[LOCKFILE DEPENDENCY SUMMARY: ${file}]\n`;
       const statLine = statRes.ok ? statRes.stdout.trim() : file;
       const body = rawDiffRes.stdout;
-      const preview =
-        body.length > lockMax
-          ? `${body.slice(0, lockMax)}\n[LOCKFILE PREVIEW TRUNCATED: omitted ${body.length - lockMax} chars]`
-          : body;
-      fileDiff = `[LOCKFILE DEPENDENCY SUMMARY: ${file}]\n${statLine}\n${preview}`;
+      const fullSummary = `${header}${statLine}\n${body}`;
+      const cap = Math.min(maxDiffChars, Math.max(200, Math.floor(maxDiffChars * 0.4) + header.length + statLine.length + 80));
+      const effectiveLimit = Math.min(maxDiffChars, cap);
+      if (fullSummary.length > effectiveLimit) {
+        const marker = `\n[LOCKFILE PREVIEW TRUNCATED: omitted ${fullSummary.length - effectiveLimit} chars]`;
+        const keep = Math.max(0, effectiveLimit - marker.length);
+        fileDiff =
+          keep > 0
+            ? `${fullSummary.slice(0, keep)}${marker}`
+            : fullSummary.slice(0, effectiveLimit);
+      } else {
+        fileDiff = fullSummary;
+      }
     } else {
       const fileDiffRes = runGit(workspaceRoot, ["show", "--format=", "--unified=3", sha, "--", `:(literal)${file}`]);
       if (!fileDiffRes.ok) {

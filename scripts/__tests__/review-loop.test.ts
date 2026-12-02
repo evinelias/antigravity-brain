@@ -788,5 +788,17 @@ describe("Phase 43: review.reviewerModel resolution & headless ensureHeadReviewB
     const combinedDiff = batches.batches.map((b) => b.diff).join("\n");
     expect(combinedDiff).toContain("[LOCKFILE DEPENDENCY SUMMARY: bun.lock]");
     expect(combinedDiff).toContain("export const v = 1;");
+
+    // Phase 49: minified assets remain visible and small maxDiffChars bounds total lockfile summary
+    fs.writeFileSync(path.join(repoDir, "app.min.js"), "console.log(1);\n", "utf8");
+    expect(run(["add", "app.min.js"]).status).toBe(0);
+    expect(run(["commit", "-m", "chore: add minified asset"]).status).toBe(0);
+    const minBatches = collectCommitReviewBatches(repoDir, "HEAD", { maxDiffChars: 6000 });
+    expect(minBatches.files).toContain("app.min.js");
+
+    const smallLock = collectCommitReviewBatches(repoDir, "HEAD~1", { maxDiffChars: 260 });
+    const lockBatch = smallLock.batches.find((b) => b.files.includes("bun.lock"));
+    expect(lockBatch).toBeDefined();
+    expect(lockBatch!.diff.length).toBeLessThanOrEqual(260);
   });
 });

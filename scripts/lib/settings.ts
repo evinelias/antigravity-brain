@@ -56,7 +56,7 @@ export const DEFAULT_BRAIN_SETTINGS: BrainSettings = {
     mcpProgressHeartbeatMs: 5000,
   },
   workflow: {
-    autoPushOnPhaseComplete: true,
+    autoPushOnPhaseComplete: false,
     maxRepairDurationSec: 600,
   },
   security: {
