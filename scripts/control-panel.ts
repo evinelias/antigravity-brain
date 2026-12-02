@@ -3,6 +3,14 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { renderControlPanelHtml } from "./control-panel-ui.ts";
 import { findChromePath, nodeBin, resolveProviderBinary, stopPid } from "./lib/platform.ts";
+import {
+  loadBrainSettings,
+  resolveComboTargets,
+  resolveEnabledProviders,
+  saveBrainSettings,
+  type BrainSettings,
+  type DeepPartial,
+} from "./lib/settings.ts";
 
 const WORKSPACE_ROOT = process.cwd();
 const TMP_RUNTIME = path.join(WORKSPACE_ROOT, ".tmp-runtime");
@@ -257,8 +265,11 @@ function ensureAistudioEnv() {
     envMap.LISTEN_ADDR = `127.0.0.1:${AISTUDIO_PORT}`;
     changed = true;
   }
-  if (envMap.FIRST_EVENT_TIMEOUT !== "15") {
-    envMap.FIRST_EVENT_TIMEOUT = "15";
+  const desiredFirstEventTimeout = String(
+    loadBrainSettings(WORKSPACE_ROOT).execution.aistudioFirstEventTimeoutSec
+  );
+  if (envMap.FIRST_EVENT_TIMEOUT !== desiredFirstEventTimeout) {
+    envMap.FIRST_EVENT_TIMEOUT = desiredFirstEventTimeout;
     changed = true;
   }
   if (changed || !existsSync(AISTUDIO_ENV)) {
@@ -508,15 +519,29 @@ async function syncBrainCombo(): Promise<{ ok: boolean; models: string[]; messag
   const cookie = await loginOmniroute();
   if (!cookie) return { ok: false, models: [], message: "Could not authenticate to OmniRoute." };
 
-  const aistudioModels = await fetchModels(`http://127.0.0.1:${AISTUDIO_PORT}/v1/models`, getAistudioClientKey());
-  const geminiKey = await getGeminiWebClientKey();
-  const geminiModels = await fetchModels(`http://127.0.0.1:${GEMINI_WEB_PORT}/v1/models`, geminiKey);
+  const settings = loadBrainSettings(WORKSPACE_ROOT);
+  const enabled = resolveEnabledProviders(settings);
 
-  const targets: string[] = [];
+  const aistudioModels = enabled.aistudio
+    ? await fetchModels(`http://127.0.0.1:${AISTUDIO_PORT}/v1/models`, getAistudioClientKey())
+    : [];
+  const geminiKey = enabled.geminiWeb ? await getGeminiWebClientKey() : "";
+  const geminiModels = enabled.geminiWeb
+    ? await fetchModels(`http://127.0.0.1:${GEMINI_WEB_PORT}/v1/models`, geminiKey)
+    : [];
+
+  let geminiRef: string | null = null;
+  let aiRef: string | null = null;
   const errors: string[] = [];
 
-  if (geminiModels.length > 0) {
-    const best = pickBestModel(geminiModels, ["gemini-4-neon-thinking", "gemini-4-neon", "gemini-4-hydrogen-thinking", "gemini-3.6-flash-thinking"]);
+  if (enabled.geminiWeb && geminiModels.length > 0) {
+    const best = pickBestModel(geminiModels, [
+      settings.routing.webModel,
+      "gemini-4-neon-thinking",
+      "gemini-4-neon",
+      "gemini-4-hydrogen-thinking",
+      "gemini-3.6-flash-thinking",
+    ]);
     if (best) {
       const wired = await upsertProviderAndConnection(cookie, {
         name: "Gemini Web Local",
@@ -525,13 +550,19 @@ async function syncBrainCombo(): Promise<{ ok: boolean; models: string[]; messag
         apiKey: geminiKey || "local-key",
         defaultModel: best,
       });
-      if (wired) targets.push(wired.modelRef);
+      if (wired) geminiRef = wired.modelRef;
       else errors.push("Failed to wire gemini-web-local node in OmniRoute.");
     }
   }
 
-  if (aistudioModels.length > 0) {
-    const best = pickBestModel(aistudioModels, ["gemini-4-hydrogen", "gemini-4-neon", "gemini-3.1-pro-preview", "gemini-3.8-flash"]);
+  if (enabled.aistudio && aistudioModels.length > 0) {
+    const best = pickBestModel(aistudioModels, [
+      settings.routing.aistudioModel,
+      "gemini-4-hydrogen",
+      "gemini-4-neon",
+      "gemini-3.1-pro-preview",
+      "gemini-3.8-flash",
+    ]);
     if (best) {
       const wired = await upsertProviderAndConnection(cookie, {
         name: "AIStudio Local",
@@ -540,16 +571,37 @@ async function syncBrainCombo(): Promise<{ ok: boolean; models: string[]; messag
         apiKey: getAistudioClientKey(),
         defaultModel: best,
       });
-      if (wired) targets.push(wired.modelRef);
+      if (wired) aiRef = wired.modelRef;
       else errors.push("Failed to wire aistudio-local node in OmniRoute.");
     }
   }
+
+  const orderRefs = (primary: "gemini-web" | "aistudio"): string[] => {
+    const ordered = primary === "aistudio" ? [aiRef, geminiRef] : [geminiRef, aiRef];
+    return ordered.filter((r): r is string => Boolean(r));
+  };
+
+  const thinkModels =
+    settings.providerMode === "web-only"
+      ? (geminiRef ? [geminiRef] : [])
+      : settings.providerMode === "aistudio-only"
+        ? (aiRef ? [aiRef] : [])
+        : orderRefs(settings.routing.thinkPrimary);
+
+  const codeModels =
+    settings.providerMode === "web-only"
+      ? (geminiRef ? [geminiRef] : [])
+      : settings.providerMode === "aistudio-only"
+        ? (aiRef ? [aiRef] : [])
+        : orderRefs(settings.routing.codePrimary);
+
+  const targets = thinkModels.length > 0 ? thinkModels : codeModels;
 
   if (targets.length === 0) {
     lastComboModels = [];
     lastSyncMessage = errors.length
       ? errors.join(" ")
-      : "No live provider models discovered yet. Connect at least one Google account.";
+      : `No live models discovered for mode '${settings.providerMode}'. Connect an enabled Google account.`;
     return { ok: false, models: [], message: lastSyncMessage };
   }
 
@@ -586,14 +638,13 @@ async function syncBrainCombo(): Promise<{ ok: boolean; models: string[]; messag
     return { ok: false, models: targets, message: lastSyncMessage };
   }
 
-  // Also sync specialized dual combos: brain-think (Gemini Web primary) and brain-code (AI Studio primary)
   await Promise.allSettled([
-    upsertCombo("brain-think", targets),
-    upsertCombo("brain-code", targets.length > 1 ? [targets[1], targets[0]] : targets),
+    upsertCombo("brain-think", thinkModels.length > 0 ? thinkModels : targets),
+    upsertCombo("brain-code", codeModels.length > 0 ? codeModels : targets),
   ]);
 
   lastComboModels = targets;
-  lastSyncMessage = `Synced brain-combo, brain-think, and brain-code (${targets.length} provider(s)).`;
+  lastSyncMessage = `Synced brain-combo, brain-think, and brain-code (${settings.providerMode}, ${targets.length} target(s)).`;
   return { ok: true, models: targets, message: lastSyncMessage };
 }
 
@@ -664,7 +715,12 @@ async function stopAllManaged() {
 
 async function bootstrap() {
   ensureOmnirouteEnv();
-  await Promise.all([ensureOmnirouteRunning(), ensureGeminiWebRunning(), ensureAistudioRunning(false)]);
+  const enabled = resolveEnabledProviders(loadBrainSettings(WORKSPACE_ROOT));
+  await Promise.all([
+    ensureOmnirouteRunning(),
+    enabled.geminiWeb ? ensureGeminiWebRunning() : Promise.resolve(),
+    enabled.aistudio ? ensureAistudioRunning(false) : Promise.resolve(),
+  ]);
   for (let i = 0; i < 30; i++) {
     try {
       const h = await fetch(`http://127.0.0.1:${OMNIROUTE_PORT}/api/health`, { signal: AbortSignal.timeout(1500) });
@@ -692,50 +748,80 @@ export function computeComboRoutingState(
     geminiWebReady: boolean;
     geminiWebReason?: string;
   },
-  combos: { brainThinkChain: string[]; brainCodeChain: string[] }
+  combos: { brainThinkChain: string[]; brainCodeChain: string[] },
+  settings?: BrainSettings
 ): { brainThink: ComboRouteStatus; brainCode: ComboRouteStatus } {
+  const mode = settings?.providerMode ?? "dual";
+  const resolved = settings ? resolveComboTargets(settings) : null;
+
   const thinkOrder =
     combos.brainThinkChain.length > 0
       ? combos.brainThinkChain
-      : ["gemini-web2api-go/gemini-4-neon-thinking", "aistudio2api/gemini-4-hydrogen"];
+      : (resolved?.["brain-think"] ?? ["gemini-web2api-go/gemini-4-neon-thinking", "aistudio2api/gemini-4-hydrogen"]);
   const codeOrder =
     combos.brainCodeChain.length > 0
       ? combos.brainCodeChain
-      : ["aistudio2api/gemini-4-hydrogen", "gemini-web2api-go/gemini-4-neon-thinking"];
+      : (resolved?.["brain-code"] ?? ["aistudio2api/gemini-4-hydrogen", "gemini-web2api-go/gemini-4-neon-thinking"]);
 
-  const brainThink: ComboRouteStatus = providers.geminiWebReady
-    ? { configuredOrder: thinkOrder, activeMode: "PRIMARY", activeProvider: "gemini-web2api-go" }
-    : providers.aistudioReady
-      ? {
-          configuredOrder: thinkOrder,
-          activeMode: "FALLBACK",
-          activeProvider: "aistudio2api",
-          reason: providers.geminiWebReason || "Gemini Web (8083) unavailable — falling back to AI Studio (2048)",
-        }
-      : {
-          configuredOrder: thinkOrder,
-          activeMode: "UNAVAILABLE",
-          activeProvider: null,
-          reason: "Both Gemini Web (8083) and AI Studio (2048) unavailable",
-        };
+  const evaluateSlot = (primary: "gemini-web" | "aistudio", order: string[]): ComboRouteStatus => {
+    if (mode === "web-only") {
+      return providers.geminiWebReady
+        ? { configuredOrder: order, activeMode: "PRIMARY", activeProvider: "gemini-web2api-go" }
+        : {
+            configuredOrder: order,
+            activeMode: "UNAVAILABLE",
+            activeProvider: null,
+            reason: providers.geminiWebReason || "Gemini Web (8083) unavailable (mode: web-only)",
+          };
+    }
+    if (mode === "aistudio-only") {
+      return providers.aistudioReady
+        ? { configuredOrder: order, activeMode: "PRIMARY", activeProvider: "aistudio2api" }
+        : {
+            configuredOrder: order,
+            activeMode: "UNAVAILABLE",
+            activeProvider: null,
+            reason: providers.aistudioReason || "AI Studio (2048) unavailable (mode: aistudio-only)",
+          };
+    }
+    if (primary === "gemini-web") {
+      return providers.geminiWebReady
+        ? { configuredOrder: order, activeMode: "PRIMARY", activeProvider: "gemini-web2api-go" }
+        : providers.aistudioReady
+          ? {
+              configuredOrder: order,
+              activeMode: "FALLBACK",
+              activeProvider: "aistudio2api",
+              reason: providers.geminiWebReason || "Gemini Web (8083) unavailable — falling back to AI Studio (2048)",
+            }
+          : {
+              configuredOrder: order,
+              activeMode: "UNAVAILABLE",
+              activeProvider: null,
+              reason: "Both Gemini Web (8083) and AI Studio (2048) unavailable",
+            };
+    }
+    return providers.aistudioReady
+      ? { configuredOrder: order, activeMode: "PRIMARY", activeProvider: "aistudio2api" }
+      : providers.geminiWebReady
+        ? {
+            configuredOrder: order,
+            activeMode: "FALLBACK",
+            activeProvider: "gemini-web2api-go",
+            reason: providers.aistudioReason || "AI Studio (2048) unavailable/unauthenticated — falling back to Gemini Web (8083)",
+          }
+        : {
+            configuredOrder: order,
+            activeMode: "UNAVAILABLE",
+            activeProvider: null,
+            reason: "Both AI Studio (2048) and Gemini Web (8083) unavailable",
+          };
+  };
 
-  const brainCode: ComboRouteStatus = providers.aistudioReady
-    ? { configuredOrder: codeOrder, activeMode: "PRIMARY", activeProvider: "aistudio2api" }
-    : providers.geminiWebReady
-      ? {
-          configuredOrder: codeOrder,
-          activeMode: "FALLBACK",
-          activeProvider: "gemini-web2api-go",
-          reason: providers.aistudioReason || "AI Studio (2048) unavailable/unauthenticated — falling back to Gemini Web (8083)",
-        }
-      : {
-          configuredOrder: codeOrder,
-          activeMode: "UNAVAILABLE",
-          activeProvider: null,
-          reason: "Both AI Studio (2048) and Gemini Web (8083) unavailable",
-        };
-
-  return { brainThink, brainCode };
+  return {
+    brainThink: evaluateSlot(settings?.routing.thinkPrimary ?? "gemini-web", thinkOrder),
+    brainCode: evaluateSlot(settings?.routing.codePrimary ?? "aistudio", codeOrder),
+  };
 }
 
 const STATUS_CACHE_TTL_MS = 4000;
@@ -875,22 +961,28 @@ async function buildStatusPayload(): Promise<Record<string, unknown>> {
       ? gemBundleRes.value
       : { models: [] as string[], cookieCount: 0, telemetry: "Telemetry unavailable" as unknown };
   const rawOmni = omniTelRes.status === "fulfilled" ? omniTelRes.value : "Telemetry unavailable";
+  const settings = loadBrainSettings(WORKSPACE_ROOT);
+  const enabledProviders = resolveEnabledProviders(settings);
   const routingState = computeComboRoutingState(
     {
-      aistudioReady: aiOnline && aiAuth && aiModels.length > 0,
-      aistudioReason: !aiOnline
-        ? "AI Studio (2048) unreachable — falling back to Gemini Web (8083)"
-        : !aiAuth
-          ? "AI Studio (2048) unauthenticated — falling back to Gemini Web (8083)"
-          : aiModels.length === 0
-            ? "AI Studio (2048) has no models — falling back to Gemini Web (8083)"
+      aistudioReady: enabledProviders.aistudio && aiOnline && aiAuth && aiModels.length > 0,
+      aistudioReason: !enabledProviders.aistudio
+        ? "Disabled by providerMode"
+        : !aiOnline
+          ? "AI Studio (2048) unreachable — falling back to Gemini Web (8083)"
+          : !aiAuth
+            ? "AI Studio (2048) unauthenticated — falling back to Gemini Web (8083)"
+            : aiModels.length === 0
+              ? "AI Studio (2048) has no models — falling back to Gemini Web (8083)"
+              : undefined,
+      geminiWebReady: enabledProviders.geminiWeb && gemOnline && gemBundle.cookieCount > 0 && gemBundle.models.length > 0,
+      geminiWebReason: !enabledProviders.geminiWeb
+        ? "Disabled by providerMode"
+        : !gemOnline
+          ? "Gemini Web (8083) unreachable — falling back to AI Studio (2048)"
+          : gemBundle.cookieCount === 0
+            ? "Gemini Web (8083) has no session cookies — falling back to AI Studio (2048)"
             : undefined,
-      geminiWebReady: gemOnline && gemBundle.cookieCount > 0 && gemBundle.models.length > 0,
-      geminiWebReason: !gemOnline
-        ? "Gemini Web (8083) unreachable — falling back to AI Studio (2048)"
-        : gemBundle.cookieCount === 0
-          ? "Gemini Web (8083) has no session cookies — falling back to AI Studio (2048)"
-          : undefined,
     },
     {
       brainThinkChain:
@@ -901,20 +993,30 @@ async function buildStatusPayload(): Promise<Record<string, unknown>> {
         rawOmni && typeof rawOmni === "object" && "brainCodeChain" in rawOmni
           ? ((rawOmni as { brainCodeChain?: string[] }).brainCodeChain ?? [])
           : [],
-    }
+    },
+    settings
   );
   const omniTelemetry =
     rawOmni && typeof rawOmni === "object" ? { ...(rawOmni as Record<string, unknown>), routingState } : rawOmni;
 
   return {
     omniroute: { online: omniOnline, port: OMNIROUTE_PORT },
-    aistudio: { online: aiOnline, port: AISTUDIO_PORT, hasAuth: hasAistudioAuth(), modelCount: aiModels.length },
+    aistudio: {
+      online: aiOnline,
+      port: AISTUDIO_PORT,
+      hasAuth: hasAistudioAuth(),
+      modelCount: aiModels.length,
+      disabled: !enabledProviders.aistudio,
+    },
     geminiWeb: {
       online: gemOnline,
       port: GEMINI_WEB_PORT,
       cookieCount: gemBundle.cookieCount,
       modelCount: gemBundle.models.length,
+      disabled: !enabledProviders.geminiWeb,
     },
+    settings,
+    enabledProviders,
     mcpBridgeReady: existsSync(MCP_BRIDGE_PATH),
     brainComboModels: lastComboModels,
     lastSyncMessage,
@@ -1158,6 +1260,55 @@ if (import.meta.main) {
         });
       } catch (err) {
         return Response.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, { status: 500 });
+      }
+    }
+
+    if (req.method === "GET" && url.pathname === "/api/settings") {
+      const settings = loadBrainSettings(WORKSPACE_ROOT);
+      return Response.json({
+        ok: true,
+        settings,
+        enabledProviders: resolveEnabledProviders(settings),
+        resolvedCombos: resolveComboTargets(settings),
+      });
+    }
+
+    if (req.method === "POST" && url.pathname === "/api/settings") {
+      try {
+        const prev = loadBrainSettings(WORKSPACE_ROOT);
+        const body = (await req.json().catch(() => ({}))) as DeepPartial<BrainSettings>;
+        const settings = saveBrainSettings(body, WORKSPACE_ROOT);
+        const enabledProviders = resolveEnabledProviders(settings);
+        const resolvedCombos = resolveComboTargets(settings);
+        const restartRequired: string[] = [];
+
+        if (prev.execution.aistudioFirstEventTimeoutSec !== settings.execution.aistudioFirstEventTimeoutSec) {
+          ensureAistudioEnv();
+          if (await isPortListening(AISTUDIO_PORT)) {
+            restartRequired.push("aistudio2api");
+          }
+        }
+
+        let comboSynced = false;
+        if (await isPortListening(OMNIROUTE_PORT)) {
+          const syncRes = await syncBrainCombo();
+          comboSynced = syncRes.ok;
+        }
+        statusCache = null;
+
+        return Response.json({
+          ok: true,
+          settings,
+          enabledProviders,
+          resolvedCombos,
+          comboSynced,
+          restartRequired,
+        });
+      } catch (err) {
+        return Response.json(
+          { ok: false, error: err instanceof Error ? err.message : String(err) },
+          { status: 400 }
+        );
       }
     }
 

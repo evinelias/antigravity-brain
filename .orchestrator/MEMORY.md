@@ -28,6 +28,7 @@
 - Do NOT enable OmniRoute's built-in admin MCP or MITM/TPROXY modes.
 - Never commit `.env`, `.env.*`, `.*-data/`, `.orchestrator/history/*`, or raw API/admin tokens/passwords/cookies.
 - Strict worker neutrality: workers report objective facts only and never nudge `ORCHESTRATOR_STATUS`.
+- Auto-Push Policy: After any verified phase commit on a clean branch with a configured `origin` remote, automatically run `git push origin <branch>` on or before consulting the brain (unless `workflow.autoPushOnPhaseComplete` is `false` in `.omniroute-data/brain-settings.json`). Never force-push or push failing/dirty-secret trees.
 
 ## Completed Milestones
 - Phases 1–4: Scaffolded MCP server, launchers, Control Panel (`127.0.0.1:20129`), `start.bat`/`stop.bat`, and verified end-to-end `consult_brain` loop.
@@ -37,3 +38,4 @@
 - Phases 15–16: Enforced strict worker neutrality (`SKILL.md` + `sanitizeWorkerNote`), added `computeComboRoutingState` + `bun test` suite (`scripts/__tests__/brain-system.test.ts`), and completed open-source repo hygiene cleanup.
 - Phase 17: Added MIT `LICENSE` (`Copyright (c) 2026 evinelias`), `"license": "MIT"` in `package.json`, `## License` in `README.md`, and squashed local git history to a single clean public-release commit.
 - Phase 18: Removed duplicate `resolveProviderBinary` in `scripts/setup.ts`, added pinned provider tags/atomic temp downloads/SHA-256 verification, passed `contextFiles` and `parseApplyResult` + finite default `maxTurns` in `scripts/brain-runner.ts`, added canonical symlink validation to `resolveSafeTargetPath` in `scripts/brain-mcp.ts`, and added `"test": "bun test"` in `package.json`.
+- Phase 20: Added centralized `.omniroute-data/brain-settings.json` persistence (`scripts/lib/settings.ts`), `/api/settings` + provider mode awareness (`dual`, `web-only`, `aistudio-only`) in `scripts/control-panel.ts`, dynamic settings + `"unlimited"` repair/turn limits with no-op circuit breaker in `scripts/brain-mcp.ts` & `scripts/brain-runner.ts`, and the Auto-Push on Verified Phase Completion rule in `SKILL.md`.

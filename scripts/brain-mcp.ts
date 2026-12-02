@@ -5,6 +5,7 @@ import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkS
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
+import { loadBrainSettings } from "./lib/settings.ts";
 
 const DEFAULT_BASE_URL = "http://127.0.0.1:20128/v1";
 const DEFAULT_MODEL = "brain-combo";
@@ -607,6 +608,7 @@ async function streamOmniRouteCompletion(opts: {
   model: string;
   messages: Array<{ role: string; content: string }>;
   timeoutMs: number;
+  heartbeatMs?: number;
   extra?: McpExtraContext;
 }): Promise<{ text: string; model: string; elapsedMs: number }> {
   const completionsUrl = `${opts.baseUrl}/chat/completions`;
@@ -636,7 +638,7 @@ async function streamOmniRouteCompletion(opts: {
   const heartbeat = setInterval(() => {
     const elapsedSec = Math.round((Date.now() - startedAt) / 1000);
     void emitProgress(`Brain thinking/streaming (${elapsedSec}s elapsed, ${charsReceived} chars)...`);
-  }, 5000);
+  }, opts.heartbeatMs ?? 5000);
 
   try {
     const response = await fetch(completionsUrl, {
@@ -879,7 +881,9 @@ server.registerTool(
       userMessageParts.push("## WORKER NOTE\n" + safeNote);
     }
 
-    const timeoutMs = Number(process.env.OMNIROUTE_APPLY_TIMEOUT_MS) || 300_000;
+    const brainSettings = loadBrainSettings(BRAIN_HOME);
+    const timeoutMs =
+      Number(process.env.OMNIROUTE_APPLY_TIMEOUT_MS) || brainSettings.execution.requestTimeoutSec * 1000;
     let generatedPrompt = "";
     let routedModel = targetModel;
     let latencyMs = 0;
@@ -893,6 +897,7 @@ server.registerTool(
           { role: "user", content: userMessageParts.join("\n\n---\n\n") },
         ],
         timeoutMs,
+        heartbeatMs: brainSettings.execution.mcpProgressHeartbeatMs,
         extra: extra as McpExtraContext,
       });
       generatedPrompt = streamed.text;
@@ -979,7 +984,10 @@ server.registerTool(
       dryRun: z.boolean().optional().default(false).describe("Validate and report manifest without writing files."),
       model: z.string().optional().describe("Overrides combo/model (default: brain-code, falling back to brain-combo)."),
       verifyCmd: z.string().optional().describe("Optional shell command to run in workspaceRoot after applying files."),
-      maxRepairAttempts: z.number().int().min(0).max(3).optional().default(1).describe("Auto-repair attempts if verifyCmd fails (default: 1)."),
+      maxRepairAttempts: z
+        .union([z.number().int().min(0), z.literal("unlimited")])
+        .optional()
+        .describe("Auto-repair attempts if verifyCmd fails (integer >= 0 or 'unlimited'; defaults to brain-settings.json)."),
       turn: z.number().int().min(1).optional().describe("Optional 1-based autonomous loop turn index."),
       maxTurns: z.number().int().min(1).optional().describe("Optional max autonomous turns (unlimited if omitted)."),
     },
@@ -1023,7 +1031,9 @@ server.registerTool(
     contextSections.push("## INSTRUCTION\n" + instruction.trim());
 
     const targetModel = model?.trim() || defaultModel;
-    const timeoutMs = Number(process.env.OMNIROUTE_APPLY_TIMEOUT_MS) || 300_000;
+    const brainSettings = loadBrainSettings(BRAIN_HOME);
+    const timeoutMs =
+      Number(process.env.OMNIROUTE_APPLY_TIMEOUT_MS) || brainSettings.execution.requestTimeoutSec * 1000;
     let rawResponse = "";
     let routedModel = targetModel;
     let elapsedMs = 0;
@@ -1038,6 +1048,7 @@ server.registerTool(
           { role: "user", content: contextSections.join("\n\n---\n\n") },
         ],
         timeoutMs,
+        heartbeatMs: brainSettings.execution.mcpProgressHeartbeatMs,
         extra: extra as McpExtraContext,
       });
       rawResponse = streamed.text;
@@ -1100,7 +1111,8 @@ server.registerTool(
     let repairAttempts = 0;
     let verifyOutput = "";
     if (verifyCmd && verifyCmd.trim().length > 0 && !dryRun && applied.length > 0) {
-      const maxRepairs = typeof maxRepairAttempts === "number" ? maxRepairAttempts : 1;
+      const configuredMaxRepairs = maxRepairAttempts ?? brainSettings.execution.maxRepairAttempts;
+      const maxRepairs = configuredMaxRepairs === "unlimited" ? Number.POSITIVE_INFINITY : configuredMaxRepairs;
       for (let attempt = 0; attempt <= maxRepairs; attempt++) {
         const res = spawnSync(verifyCmd, { cwd: targetRoot, shell: true, encoding: "utf8", timeout: 60_000 });
         if (res.status === 0) {
@@ -1139,17 +1151,30 @@ server.registerTool(
                 { role: "user", content: repairPrompt },
               ],
               timeoutMs,
+              heartbeatMs: brainSettings.execution.mcpProgressHeartbeatMs,
               extra: extra as McpExtraContext,
             });
             parsedStatus = parseOrchestratorStatus(repairStream.text);
             guardrail = evaluateStopGuardrail(parsedStatus, turn, maxTurns);
             const rf = parseFileBlocks(repairStream.text);
             const rp = parsePatchBlocks(repairStream.text);
+            let repairChanges = 0;
             if (!rf.unclosedPath && !rp.unclosedPath) {
-              applyFileBlocks(targetRoot, rf.blocks, { allowlist: targetFiles, timestamp: `${stamp}-r${repairAttempts}` });
-              applyPatchBlocks(targetRoot, rp.patches, { allowlist: targetFiles, timestamp: `${stamp}-r${repairAttempts}` });
+              const rfRes = applyFileBlocks(targetRoot, rf.blocks, {
+                allowlist: targetFiles,
+                timestamp: `${stamp}-r${repairAttempts}`,
+              });
+              const rpRes = applyPatchBlocks(targetRoot, rp.patches, {
+                allowlist: targetFiles,
+                timestamp: `${stamp}-r${repairAttempts}`,
+              });
+              repairChanges = rfRes.applied.length + rpRes.applied.length;
             }
             if (parsedStatus === "NEED_HUMAN") break;
+            if (repairChanges === 0) {
+              verifyOutput = `${verifyOutput}\n[circuit-breaker] Repair attempt ${repairAttempts} applied 0 changes; stopping repair loop.`.trim();
+              break;
+            }
           } catch {
             break;
           }

@@ -18,6 +18,15 @@ import {
 } from "../brain-runner.ts";
 import { computeComboRoutingState } from "../control-panel.ts";
 import { exeName, resolveProviderBinary } from "../lib/platform.ts";
+import {
+  DEFAULT_BRAIN_SETTINGS,
+  loadBrainSettings,
+  normalizeBrainSettings,
+  normalizeLimitValue,
+  resolveComboTargets,
+  resolveEnabledProviders,
+  saveBrainSettings,
+} from "../lib/settings.ts";
 import { verifySha256 } from "../setup.ts";
 
 describe("brain-mcp stop guardrails & status parsing", () => {
@@ -262,5 +271,110 @@ describe("platform & setup hardening", () => {
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("centralized settings & provider modes", () => {
+  test("normalizeBrainSettings clamps timeouts, supports unlimited limits, and merges defaults", () => {
+    const normalized = normalizeBrainSettings({
+      providerMode: "web-only",
+      execution: {
+        maxRepairAttempts: "unlimited",
+        runnerMaxTurns: "unlimited",
+        requestTimeoutSec: 99999,
+        aistudioFirstEventTimeoutSec: 1,
+        mcpProgressHeartbeatMs: 50,
+      },
+      workflow: {
+        autoPushOnPhaseComplete: false,
+      },
+    });
+    expect(normalized.providerMode).toBe("web-only");
+    expect(normalized.execution.maxRepairAttempts).toBe("unlimited");
+    expect(normalized.execution.runnerMaxTurns).toBe("unlimited");
+    expect(normalized.execution.requestTimeoutSec).toBe(1800);
+    expect(normalized.execution.aistudioFirstEventTimeoutSec).toBe(5);
+    expect(normalized.execution.mcpProgressHeartbeatMs).toBe(1000);
+    expect(normalized.workflow.autoPushOnPhaseComplete).toBe(false);
+    expect(normalizeLimitValue("0", 0, 2)).toBe(0);
+    expect(normalizeLimitValue("-5", 0, 2)).toBe(2);
+  });
+
+  test("loadBrainSettings & saveBrainSettings persist atomically and recover from corrupt JSON", () => {
+    const repoDir = path.resolve(".tmp-runtime", `test-settings-${Date.now()}`);
+    try {
+      expect(loadBrainSettings(repoDir)).toEqual(DEFAULT_BRAIN_SETTINGS);
+      const saved = saveBrainSettings(
+        {
+          providerMode: "aistudio-only",
+          execution: { maxRepairAttempts: 5, runnerMaxTurns: "unlimited" },
+        },
+        repoDir
+      );
+      expect(saved.providerMode).toBe("aistudio-only");
+      expect(saved.execution.maxRepairAttempts).toBe(5);
+      expect(loadBrainSettings(repoDir).execution.runnerMaxTurns).toBe("unlimited");
+
+      fs.writeFileSync(path.join(repoDir, ".omniroute-data", "brain-settings.json"), "{corrupt-json", "utf8");
+      expect(loadBrainSettings(repoDir)).toEqual(DEFAULT_BRAIN_SETTINGS);
+    } finally {
+      fs.rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  test("resolveEnabledProviders & resolveComboTargets handle dual, web-only, and aistudio-only", () => {
+    const webOnly = normalizeBrainSettings({ providerMode: "web-only" });
+    expect(resolveEnabledProviders(webOnly)).toEqual({ geminiWeb: true, aistudio: false });
+    expect(resolveComboTargets(webOnly)).toEqual({
+      "brain-think": ["gemini-4-neon-thinking"],
+      "brain-code": ["gemini-4-neon-thinking"],
+      "brain-combo": ["gemini-4-neon-thinking"],
+    });
+
+    const aiOnly = normalizeBrainSettings({ providerMode: "aistudio-only" });
+    expect(resolveEnabledProviders(aiOnly)).toEqual({ geminiWeb: false, aistudio: true });
+    expect(resolveComboTargets(aiOnly)).toEqual({
+      "brain-think": ["gemini-4-hydrogen"],
+      "brain-code": ["gemini-4-hydrogen"],
+      "brain-combo": ["gemini-4-hydrogen"],
+    });
+
+    const swappedDual = normalizeBrainSettings({
+      providerMode: "dual",
+      routing: { thinkPrimary: "aistudio", codePrimary: "gemini-web" },
+    });
+    expect(resolveEnabledProviders(swappedDual)).toEqual({ geminiWeb: true, aistudio: true });
+    expect(resolveComboTargets(swappedDual)).toEqual({
+      "brain-think": ["gemini-4-hydrogen", "gemini-4-neon-thinking"],
+      "brain-code": ["gemini-4-neon-thinking", "gemini-4-hydrogen"],
+      "brain-combo": ["gemini-4-hydrogen", "gemini-4-neon-thinking"],
+    });
+  });
+
+  test("computeComboRoutingState handles 1-target and 2-target modes", () => {
+    const webOnly = normalizeBrainSettings({ providerMode: "web-only" });
+    const webState = computeComboRoutingState(
+      { aistudioReady: false, geminiWebReady: true },
+      { brainThinkChain: ["gemini-web/gemini-4-neon-thinking"], brainCodeChain: ["gemini-web/gemini-4-neon-thinking"] },
+      webOnly
+    );
+    expect(webState.brainThink.activeMode).toBe("PRIMARY");
+    expect(webState.brainCode.activeMode).toBe("PRIMARY");
+    expect(webState.brainCode.activeProvider).toBe("gemini-web2api-go");
+
+    const aiOnly = normalizeBrainSettings({ providerMode: "aistudio-only" });
+    const aiDownState = computeComboRoutingState(
+      { aistudioReady: false, geminiWebReady: true },
+      { brainThinkChain: [], brainCodeChain: [] },
+      aiOnly
+    );
+    expect(aiDownState.brainThink.activeMode).toBe("UNAVAILABLE");
+    expect(aiDownState.brainCode.activeMode).toBe("UNAVAILABLE");
+  });
+
+  test("brain-runner parseArgs supports unlimited max-turns and max-repair", () => {
+    const cfg = parseRunnerArgs(["--max-turns", "unlimited", "--max-repair", "unlimited"]);
+    expect(cfg.maxTurns).toBe("unlimited");
+    expect(cfg.maxRepair).toBe("unlimited");
   });
 });

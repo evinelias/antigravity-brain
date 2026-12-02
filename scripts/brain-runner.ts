@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { loadBrainSettings, normalizeLimitValue, type BrainSettings, type LimitValue } from "./lib/settings.ts";
 
 export const DEFAULT_MAX_TURNS = 10;
 
@@ -9,8 +10,8 @@ export interface RunnerConfig {
   workspace: string;
   goal?: string;
   verifyCmd?: string;
-  maxTurns: number;
-  maxRepair: number;
+  maxTurns: LimitValue;
+  maxRepair: LimitValue;
   thinkModel: string;
   codeModel: string;
   dryRun: boolean;
@@ -46,11 +47,12 @@ function redactSecrets(input: string): string {
     .replace(/((?:api[_-]?key|token|secret|password|cookie)\s*[:=]\s*["']?)[^\s"',;]+/gi, "$1[REDACTED]");
 }
 
-export function parseArgs(argv: string[]): RunnerConfig {
+export function parseArgs(argv: string[], settingsOverride?: BrainSettings): RunnerConfig {
+  const settings = settingsOverride ?? loadBrainSettings(path.resolve(import.meta.dir, ".."));
   const cfg: RunnerConfig = {
     workspace: process.cwd(),
-    maxTurns: DEFAULT_MAX_TURNS,
-    maxRepair: 2,
+    maxTurns: settings.execution.runnerMaxTurns ?? DEFAULT_MAX_TURNS,
+    maxRepair: settings.execution.maxRepairAttempts ?? 2,
     thinkModel: "brain-think",
     codeModel: "brain-code",
     dryRun: false,
@@ -66,23 +68,33 @@ export function parseArgs(argv: string[]): RunnerConfig {
     else if (arg === "--goal") cfg.goal = next();
     else if (arg === "--verify" || arg === "--verify-cmd") cfg.verifyCmd = next();
     else if (arg === "--maxTurns" || arg === "--max-turns") {
-      const n = Number(next());
-      if (!Number.isFinite(n) || n <= 0) {
-        throw new Error(`Invalid --max-turns value: must be a positive integer`);
+      const rawVal = next();
+      if (rawVal.trim().toLowerCase() === "unlimited") {
+        cfg.maxTurns = "unlimited";
+      } else {
+        const parsed = normalizeLimitValue(rawVal, 1, -1);
+        if (parsed === -1) {
+          throw new Error(`Invalid --max-turns value: must be a positive integer or 'unlimited'`);
+        }
+        cfg.maxTurns = parsed;
       }
-      cfg.maxTurns = Math.floor(n);
     } else if (arg === "--maxRepair" || arg === "--max-repair") {
-      const n = Number(next());
-      if (!Number.isFinite(n) || n < 0) {
-        throw new Error(`Invalid --max-repair value: must be a non-negative integer`);
+      const rawVal = next();
+      if (rawVal.trim().toLowerCase() === "unlimited") {
+        cfg.maxRepair = "unlimited";
+      } else {
+        const parsed = normalizeLimitValue(rawVal, 0, -1);
+        if (parsed === -1) {
+          throw new Error(`Invalid --max-repair value: must be a non-negative integer or 'unlimited'`);
+        }
+        cfg.maxRepair = parsed;
       }
-      cfg.maxRepair = Math.floor(n);
     } else if (arg === "--thinkModel" || arg === "--think-model") cfg.thinkModel = next();
     else if (arg === "--codeModel" || arg === "--code-model") cfg.codeModel = next();
     else if (arg === "--dryRun" || arg === "--dry-run") cfg.dryRun = true;
     else if (arg === "--help" || arg === "-h") {
       console.log(
-        `Usage: bun run scripts/brain-runner.ts [--workspace <dir>] [--goal <text>] [--verify <cmd>] [--maxTurns <n> (default: ${DEFAULT_MAX_TURNS})] [--maxRepair <n>] [--thinkModel <id>] [--codeModel <id>] [--dryRun]`
+        `Usage: bun run scripts/brain-runner.ts [--workspace <dir>] [--goal <text>] [--verify <cmd>] [--maxTurns <n|unlimited> (default: ${DEFAULT_MAX_TURNS})] [--maxRepair <n|unlimited>] [--thinkModel <id>] [--codeModel <id>] [--dryRun]`
       );
       process.exit(0);
     }
@@ -319,7 +331,8 @@ async function main() {
     });
     log(`Brain status ready: ${extractTextContent(statusRes).split(/\r?\n/)[0] ?? "ok"}`);
 
-    for (let turn = 1; !cfg.maxTurns || turn <= cfg.maxTurns; turn++) {
+    const turnLimit = cfg.maxTurns === "unlimited" ? Number.POSITIVE_INFINITY : cfg.maxTurns;
+    for (let turn = 1; turn <= turnLimit; turn++) {
       if (checkAndClearStopFlag(cfg.workspace)) {
         log("Stop flag detected (.orchestrator/runner.stop); exiting.");
         persistState({ status: "stopped", turn, phase: "stopped", stopReason: "runner.stop" });
@@ -340,7 +353,7 @@ async function main() {
         goal: thinkNote,
         model: cfg.thinkModel,
         turn,
-        maxTurns: cfg.maxTurns,
+        maxTurns: cfg.maxTurns === "unlimited" ? undefined : cfg.maxTurns,
         workspaceRoot: cfg.workspace,
         workspace: cfg.workspace,
       });
