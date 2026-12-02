@@ -6,6 +6,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import { loadBrainSettings, type BrainSettings } from "./lib/settings.ts";
+import { redactSensitiveOutput } from "./lib/redaction.ts";
 
 export function resolveReviewRequestModel(settings: Pick<BrainSettings, "review">): string {
   const pinned = settings.review.reviewerModel?.trim() ?? "";
@@ -230,10 +231,19 @@ function getConfig() {
   return { baseUrl, rawKey, apiKeyConfigured, keySource, defaultModel };
 }
 
+function safeRedact(message: string): string {
+  try {
+    const patterns = loadBrainSettings(BRAIN_HOME).security.redactionPatterns;
+    return redactSensitiveOutput(message, patterns);
+  } catch {
+    return redactSensitiveOutput(message);
+  }
+}
+
 function errorResult(message: string) {
   return {
     isError: true as const,
-    content: [{ type: "text" as const, text: message }],
+    content: [{ type: "text" as const, text: safeRedact(message) }],
   };
 }
 
@@ -868,7 +878,7 @@ export interface AsyncVerifyResult {
 export async function runVerifyCommandAsync(
   verifyCmd: string,
   cwd: string,
-  opts?: { timeoutMs?: number; maxOutputChars?: number }
+  opts?: { timeoutMs?: number; maxOutputChars?: number; redactionPatterns?: readonly string[] }
 ): Promise<AsyncVerifyResult> {
   let argv: string[];
   try {
@@ -933,14 +943,16 @@ export async function runVerifyCommandAsync(
       settled = true;
       cleanup();
       const combined = (stderr ? `${stderr}\n${err.message}` : err.message).trim();
+      const safeOut = redactSensitiveOutput(stdout, opts?.redactionPatterns);
+      const safeErr = redactSensitiveOutput(combined, opts?.redactionPatterns);
       resolve({
         ok: false,
         exitCode: null,
-        stdout,
-        stderr: combined,
-        output: combined,
+        stdout: safeOut,
+        stderr: safeErr,
+        output: safeErr,
         timedOut,
-        error: err.message,
+        error: redactSensitiveOutput(err.message, opts?.redactionPatterns),
       });
     });
 
@@ -952,12 +964,15 @@ export async function runVerifyCommandAsync(
       const output = timedOut
         ? `${base}\n[verify-timeout] Verification timed out after ${timeoutMs}ms.`.trim()
         : base;
+      const safeOut = redactSensitiveOutput(stdout, opts?.redactionPatterns);
+      const safeErr = redactSensitiveOutput(stderr, opts?.redactionPatterns);
+      const safeCombined = redactSensitiveOutput(output.slice(-maxChars), opts?.redactionPatterns);
       resolve({
         ok: !timedOut && code === 0,
         exitCode: code,
-        stdout,
-        stderr,
-        output: output.slice(-maxChars),
+        stdout: safeOut,
+        stderr: safeErr,
+        output: safeCombined,
         timedOut,
       });
     });
@@ -1682,16 +1697,16 @@ server.registerTool(
       }
     }
 
+    const brainSettings = loadBrainSettings(BRAIN_HOME);
     const targetModel = model?.trim() || defaultModel;
     const { sanitized: safeNote } = sanitizeWorkerNote(note);
+    const patterns = brainSettings.security.redactionPatterns;
     const userPrompt = buildConsultBrainUserPrompt({
-      memory: memoryContent,
-      handout: handout.content,
-      review: reviewContent,
-      workerNote: safeNote,
+      memory: redactSensitiveOutput(memoryContent, patterns),
+      handout: redactSensitiveOutput(handout.content, patterns),
+      review: redactSensitiveOutput(reviewContent, patterns),
+      workerNote: redactSensitiveOutput(safeNote, patterns),
     });
-
-    const brainSettings = loadBrainSettings(BRAIN_HOME);
     const timeoutMs =
       Number(process.env.OMNIROUTE_APPLY_TIMEOUT_MS) || brainSettings.execution.requestTimeoutSec * 1000;
     let generatedPrompt = "";
@@ -2048,13 +2063,19 @@ server.registerTool(
           }
           verifyTimeoutMs = Math.min(60_000, remVerifyMs);
         }
-        const res = await runVerifyCommandAsync(verifyCmd, targetRoot, { timeoutMs: verifyTimeoutMs });
+        const res = await runVerifyCommandAsync(verifyCmd, targetRoot, {
+          timeoutMs: verifyTimeoutMs,
+          redactionPatterns: brainSettings.security.redactionPatterns,
+        });
         if (res.ok) {
           verifyStatus = "PASS";
           break;
         }
         verifyStatus = "FAIL";
-        verifyOutput = res.output.slice(-1200);
+        verifyOutput = redactSensitiveOutput(
+          res.output.slice(-1200),
+          brainSettings.security.redactionPatterns
+        );
         if (res.error && attempt === 0) {
           // Invalid verifyCmd syntax or unspawnable executable
           try {

@@ -4,6 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import {
   acquireRunnerLock,
+  buildRunnerConfigSnapshot,
+  computeRunnerConfigHash,
   loadRunnerState,
   parseArgs,
   releaseRunnerLock,
@@ -14,6 +16,7 @@ import {
   RUNNER_EXIT_CODES,
   saveRunnerStateAtomic,
   validateBrainStatusReadiness,
+  validateResumeConfigBinding,
   writeRunnerHandout,
   type McpClientLike,
   type RunnerState,
@@ -453,5 +456,104 @@ describe("Phase 45: runner lifecycle, locking, resume, and exit codes", () => {
         content: [{ type: "text", text: JSON.stringify({ ok: true, apiKeyConfigured: true }) }],
       }).ok
     ).toBe(false);
+  });
+
+  test("Phase 52: resume config snapshot binding, --force-resume, and handout redaction", async () => {
+    const ws = makeTempDir("runner-snapshot");
+    const snapA = buildRunnerConfigSnapshot({
+      workspace: ws,
+      goal: "Build feature X",
+      targetFiles: ["b.ts", "./a.ts"],
+      contextFiles: ["d.ts", "c.ts"],
+      verifyCmd: "bun test",
+      maxTurns: 5,
+    });
+    const snapB = buildRunnerConfigSnapshot({
+      workspace: ws,
+      goal: "Build feature X",
+      targetFiles: ["a.ts", "b.ts"],
+      contextFiles: ["c.ts", "d.ts"],
+      verifyCmd: "bun test",
+      maxTurns: 5,
+    });
+    expect(computeRunnerConfigHash(snapA)).toBe(computeRunnerConfigHash(snapB));
+
+    const saved: RunnerState = {
+      version: 1,
+      runId: "r-snap",
+      status: "running",
+      pid: 123,
+      turn: 2,
+      phase: "think",
+      workspace: ws,
+      startedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      configSnapshot: snapA,
+      configHash: computeRunnerConfigHash(snapA),
+    };
+
+    expect(validateResumeConfigBinding(saved, snapB)).toEqual({ ok: true, mismatches: [] });
+
+    const changedVerify = buildRunnerConfigSnapshot({
+      workspace: ws,
+      goal: "Build feature X",
+      targetFiles: ["a.ts", "b.ts"],
+      contextFiles: ["c.ts", "d.ts"],
+      verifyCmd: "bun run lint",
+      maxTurns: 5,
+    });
+    expect(validateResumeConfigBinding(saved, changedVerify)).toEqual({
+      ok: false,
+      mismatches: ["verifyCmd"],
+    });
+    expect(validateResumeConfigBinding(saved, changedVerify, { forceResume: true })).toEqual({
+      ok: true,
+      mismatches: ["verifyCmd"],
+    });
+
+    // Missing legacy snapshot fails closed unless forceResume=true
+    const legacyState: RunnerState = { ...saved, configSnapshot: undefined, configHash: undefined };
+    expect(validateResumeConfigBinding(legacyState, snapA).ok).toBe(false);
+    expect(validateResumeConfigBinding(legacyState, snapA, { forceResume: true }).ok).toBe(true);
+
+    // runHeadlessLoop aborts before calling MCP when --resume has config mismatch
+    let mcpCalled = false;
+    const client: McpClientLike = {
+      callTool: async () => {
+        mcpCalled = true;
+        return { content: [] };
+      },
+    };
+    const cfg = parseArgs(["--workspace", ws, "--goal", "Build feature X", "--verify", "bun run lint", "--resume"]);
+    const exitCode = await runHeadlessLoop(cfg, client, new Map(), {
+      priorState: saved,
+      requireReview: false,
+      log: () => {},
+    });
+    expect(exitCode).toBe(RUNNER_EXIT_CODES.ERROR);
+    expect(mcpCalled).toBe(false);
+
+    // Handout redacts sensitive output
+    writeRunnerHandout(ws, {
+      turn: 1,
+      applyResult: {
+        appliedFiles: [],
+        rejectedPaths: [],
+        rejectedCount: 0,
+        verifyStatus: "FAIL",
+        parsedStatus: "CONTINUE",
+        needHuman: false,
+        shouldStop: false,
+        stopReason: "verify_failed",
+        isError: false,
+        cleanDone: false,
+        haltReason: "Authorization: Bearer super-secret-jwt-999",
+        rawText: "DATABASE_URL=postgres://user:pass@localhost:5432/db",
+      },
+    });
+    const handoutText = fs.readFileSync(path.join(ws, ".orchestrator", "HANDOUT.md"), "utf8");
+    expect(handoutText).not.toContain("super-secret-jwt-999");
+    expect(handoutText).not.toContain("user:pass");
+    expect(handoutText).toContain("[REDACTED]");
   });
 });

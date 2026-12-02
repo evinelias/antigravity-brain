@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { MAX_CUSTOM_REDACTION_PATTERNS, MAX_REDACTION_PATTERN_LENGTH } from "./redaction";
 
 export type ProviderMode = "web-only";
 export type ProviderTargetId = "gemini-web";
@@ -26,6 +27,7 @@ export interface BrainSettings {
   };
   security: {
     allowedWorkspaces: string[];
+    redactionPatterns: string[];
   };
   review: {
     enabled: boolean;
@@ -61,6 +63,7 @@ export const DEFAULT_BRAIN_SETTINGS: BrainSettings = {
   },
   security: {
     allowedWorkspaces: [],
+    redactionPatterns: [],
   },
   review: {
     enabled: false,
@@ -137,6 +140,27 @@ export function normalizeBrainSettings(input: unknown): BrainSettings {
       )
     : [...DEFAULT_BRAIN_SETTINGS.security.allowedWorkspaces];
 
+  const redactionPatterns = Array.isArray(rawSecurity.redactionPatterns)
+    ? Array.from(
+        new Set(
+          rawSecurity.redactionPatterns
+            .filter((x): x is string => typeof x === "string")
+            .map((x) => x.trim())
+            .filter((x) => {
+              if (x.length === 0 || x.length > MAX_REDACTION_PATTERN_LENGTH) {
+                return false;
+              }
+              try {
+                new RegExp(x);
+                return true;
+              } catch {
+                return false;
+              }
+            })
+        )
+      ).slice(0, MAX_CUSTOM_REDACTION_PATTERNS)
+    : [...DEFAULT_BRAIN_SETTINGS.security.redactionPatterns];
+
   const normalizedWebModel = normalizeModelName(rawRouting.webModel, DEFAULT_BRAIN_SETTINGS.routing.webModel);
   const normalizedWebThinkModel = normalizeModelName(
     rawRouting.webThinkModel,
@@ -194,6 +218,7 @@ export function normalizeBrainSettings(input: unknown): BrainSettings {
     },
     security: {
       allowedWorkspaces,
+      redactionPatterns,
     },
     review: {
       enabled:

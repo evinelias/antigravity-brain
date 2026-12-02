@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
 import { shouldTripRepairCircuitBreaker } from "../brain-mcp.ts";
+import { redactSensitiveOutput } from "../lib/redaction.ts";
 import { computeSettingsRestartRequired } from "../control-panel.ts";
 import {
   DEFAULT_BRAIN_SETTINGS,
@@ -98,7 +99,7 @@ describe("web-only routing, restart detection, and circuit breaker", () => {
       },
     });
     expect(loaded.workflow).toEqual({ autoPushOnPhaseComplete: false, maxRepairDurationSec: 600 });
-    expect(loaded.security).toEqual({ allowedWorkspaces: ["C:/repo"] });
+    expect(loaded.security).toEqual({ allowedWorkspaces: ["C:/repo"], redactionPatterns: [] });
   });
 
   test("Phase 44: workflow.maxRepairDurationSec default, persistence, and clamping", () => {
@@ -107,5 +108,41 @@ describe("web-only routing, restart detection, and circuit breaker", () => {
     expect(normalizeBrainSettings({ workflow: { maxRepairDurationSec: 5 } }).workflow.maxRepairDurationSec).toBe(30);
     expect(normalizeBrainSettings({ workflow: { maxRepairDurationSec: 99999 } }).workflow.maxRepairDurationSec).toBe(3600);
     expect(normalizeBrainSettings({ workflow: { maxRepairDurationSec: 180 } }).workflow.maxRepairDurationSec).toBe(180);
+  });
+
+  test("Phase 52: redactSensitiveOutput & security.redactionPatterns sanitization", () => {
+    const sample = [
+      "Authorization: Bearer secret-jwt-token-12345",
+      "Cookie: session=abc123xyz",
+      "DATABASE_URL=postgres://admin:superpass@db.example.com:5432/prod",
+      "OPENAI_KEY=sk-proj1234567890abcdef123456",
+      "GH=ghp_1234567890abcdef123456",
+      "GCP=AIzaSyA1234567890abcdefghij",
+      "AWS=AKIAIOSFODNN7EXAMPLE",
+      "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----",
+      '{"api_key":"my-secret-val","password":"pw123"}',
+      "CUSTOM=MY_CUSTOM_TOKEN_999",
+    ].join("\n");
+
+    const redacted = redactSensitiveOutput(sample, ["MY_CUSTOM_TOKEN_\\d+"]);
+    expect(redacted).not.toContain("secret-jwt-token-12345");
+    expect(redacted).not.toContain("session=abc123xyz");
+    expect(redacted).not.toContain("admin:superpass");
+    expect(redacted).not.toContain("sk-proj1234567890abcdef123456");
+    expect(redacted).not.toContain("ghp_1234567890abcdef123456");
+    expect(redacted).not.toContain("AIzaSyA1234567890abcdefghij");
+    expect(redacted).not.toContain("AKIAIOSFODNN7EXAMPLE");
+    expect(redacted).not.toContain("MIIEowIBAAKCAQEA");
+    expect(redacted).not.toContain("my-secret-val");
+    expect(redacted).not.toContain("pw123");
+    expect(redacted).not.toContain("MY_CUSTOM_TOKEN_999");
+    expect(redacted).toContain("[REDACTED]");
+
+    const normalized = normalizeBrainSettings({
+      security: {
+        redactionPatterns: ["valid_[0-9]+", "[invalid-regex", "", "valid_[0-9]+"],
+      },
+    });
+    expect(normalized.security.redactionPatterns).toEqual(["valid_[0-9]+"]);
   });
 });

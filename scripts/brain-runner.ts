@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -11,6 +12,7 @@ import {
   parseReviewMetadata,
   parseReviewSummary,
 } from "./lib/git-review.ts";
+import { redactSensitiveOutput } from "./lib/redaction.ts";
 import { loadBrainSettings, normalizeLimitValue, type BrainSettings, type LimitValue } from "./lib/settings.ts";
 
 export const DEFAULT_MAX_TURNS = 10;
@@ -55,6 +57,18 @@ export interface RunnerConfig {
   codeModel: string;
   dryRun: boolean;
   resume: boolean;
+  forceResume: boolean;
+}
+
+export interface RunnerConfigSnapshot {
+  workspace: string;
+  taskHash: string;
+  targetFiles: string[];
+  contextFiles: string[];
+  verifyCmd: string | null;
+  maxTurns: LimitValue;
+  thinkModel: string;
+  codeModel: string;
 }
 
 export interface RunnerState {
@@ -72,6 +86,8 @@ export interface RunnerState {
   startedAt: string;
   updatedAt: string;
   lastError?: string;
+  configSnapshot?: RunnerConfigSnapshot;
+  configHash?: string;
 }
 
 export interface RunnerLockMetadata {
@@ -261,6 +277,92 @@ export function resolveCatchOutcome(shuttingDown: boolean): {
     : { status: "error", exitCode: RUNNER_EXIT_CODES.ERROR };
 }
 
+function normalizeSnapshotPaths(paths?: readonly string[]): string[] {
+  if (!paths || paths.length === 0) return [];
+  return Array.from(
+    new Set(paths.map((p) => p.trim().replace(/\\/g, "/").replace(/^\.\//, "")).filter(Boolean))
+  ).sort();
+}
+
+export function buildRunnerConfigSnapshot(params: {
+  workspace: string;
+  goal?: string;
+  targetFiles?: readonly string[];
+  contextFiles?: readonly string[];
+  verifyCmd?: string | null;
+  maxTurns: LimitValue;
+  thinkModel?: string;
+  codeModel?: string;
+}): RunnerConfigSnapshot {
+  const canonicalWorkspace = path.resolve(params.workspace);
+  const normalizedWorkspace =
+    process.platform === "win32" ? canonicalWorkspace.toLowerCase() : canonicalWorkspace;
+  const taskHash = createHash("sha256").update((params.goal ?? "").trim()).digest("hex");
+  return {
+    workspace: normalizedWorkspace,
+    taskHash,
+    targetFiles: normalizeSnapshotPaths(params.targetFiles),
+    contextFiles: normalizeSnapshotPaths(params.contextFiles),
+    verifyCmd: params.verifyCmd?.trim() ? params.verifyCmd.trim() : null,
+    maxTurns: params.maxTurns,
+    thinkModel: (params.thinkModel ?? "brain-think").trim() || "brain-think",
+    codeModel: (params.codeModel ?? "brain-code").trim() || "brain-code",
+  };
+}
+
+export function computeRunnerConfigHash(snapshot: RunnerConfigSnapshot): string {
+  const canonicalJson = JSON.stringify({
+    workspace: snapshot.workspace,
+    taskHash: snapshot.taskHash,
+    targetFiles: snapshot.targetFiles,
+    contextFiles: snapshot.contextFiles,
+    verifyCmd: snapshot.verifyCmd,
+    maxTurns: snapshot.maxTurns,
+    thinkModel: snapshot.thinkModel,
+    codeModel: snapshot.codeModel,
+  });
+  return createHash("sha256").update(canonicalJson).digest("hex");
+}
+
+export function validateResumeConfigBinding(
+  savedState: RunnerState | null,
+  currentSnapshot: RunnerConfigSnapshot,
+  options?: { forceResume?: boolean }
+): { ok: boolean; mismatches: string[] } {
+  if (!savedState) {
+    return { ok: true, mismatches: [] };
+  }
+  if (!savedState.configSnapshot || !savedState.configHash) {
+    return {
+      ok: Boolean(options?.forceResume),
+      mismatches: ["missing_config_snapshot"],
+    };
+  }
+  const mismatches: string[] = [];
+  const prev = savedState.configSnapshot;
+  if (prev.workspace !== currentSnapshot.workspace) mismatches.push("workspace");
+  if (prev.taskHash !== currentSnapshot.taskHash) mismatches.push("taskHash");
+  if (JSON.stringify(prev.targetFiles) !== JSON.stringify(currentSnapshot.targetFiles)) {
+    mismatches.push("targetFiles");
+  }
+  if (JSON.stringify(prev.contextFiles) !== JSON.stringify(currentSnapshot.contextFiles)) {
+    mismatches.push("contextFiles");
+  }
+  if (prev.verifyCmd !== currentSnapshot.verifyCmd) mismatches.push("verifyCmd");
+  if (prev.maxTurns !== currentSnapshot.maxTurns) mismatches.push("maxTurns");
+  if (prev.thinkModel !== currentSnapshot.thinkModel) mismatches.push("thinkModel");
+  if (prev.codeModel !== currentSnapshot.codeModel) mismatches.push("codeModel");
+
+  const expectedHash = computeRunnerConfigHash(currentSnapshot);
+  if (mismatches.length === 0 && savedState.configHash !== expectedHash) {
+    mismatches.push("configHash");
+  }
+  return {
+    ok: mismatches.length === 0 || Boolean(options?.forceResume),
+    mismatches,
+  };
+}
+
 export function releaseRunnerLock(lockPath: string, ownerRunId: string): void {
   try {
     if (!fs.existsSync(lockPath)) return;
@@ -285,10 +387,12 @@ interface ParsedConsultResult {
 const CALL_TIMEOUT_MS = 600_000;
 
 function redactSecrets(input: string): string {
-  return input
-    .replace(/Bearer\s+[A-Za-z0-9._\-]+/gi, "Bearer [REDACTED]")
-    .replace(/\b(sk|omni|AIza)[A-Za-z0-9_\-]{10,}\b/g, "[REDACTED_KEY]")
-    .replace(/((?:api[_-]?key|token|secret|password|cookie)\s*[:=]\s*["']?)[^\s"',;]+/gi, "$1[REDACTED]");
+  try {
+    const patterns = loadBrainSettings(path.resolve(import.meta.dir, "..")).security.redactionPatterns;
+    return redactSensitiveOutput(input, patterns);
+  } catch {
+    return redactSensitiveOutput(input);
+  }
 }
 
 export function parseArgs(argv: string[], settingsOverride?: BrainSettings): RunnerConfig {
@@ -301,6 +405,7 @@ export function parseArgs(argv: string[], settingsOverride?: BrainSettings): Run
     codeModel: "brain-code",
     dryRun: false,
     resume: false,
+    forceResume: false,
   };
 
   for (let i = 0; i < argv.length; i++) {
@@ -338,9 +443,10 @@ export function parseArgs(argv: string[], settingsOverride?: BrainSettings): Run
     else if (arg === "--codeModel" || arg === "--code-model") cfg.codeModel = next();
     else if (arg === "--dryRun" || arg === "--dry-run") cfg.dryRun = true;
     else if (arg === "--resume") cfg.resume = true;
+    else if (arg === "--forceResume" || arg === "--force-resume") cfg.forceResume = true;
     else if (arg === "--help" || arg === "-h") {
       console.log(
-        `Usage: bun run scripts/brain-runner.ts [--workspace <dir>] [--goal <text>] [--verify <cmd>] [--maxTurns <n|unlimited> (default: ${DEFAULT_MAX_TURNS})] [--maxRepair <n|unlimited>] [--thinkModel <id>] [--codeModel <id>] [--resume] [--dryRun]`
+        `Usage: bun run scripts/brain-runner.ts [--workspace <dir>] [--goal <text>] [--verify <cmd>] [--maxTurns <n|unlimited> (default: ${DEFAULT_MAX_TURNS})] [--maxRepair <n|unlimited>] [--thinkModel <id>] [--codeModel <id>] [--resume] [--force-resume] [--dryRun]`
       );
       process.exit(0);
     }
@@ -847,6 +953,7 @@ export async function runHeadlessLoop(
     requireReview?: boolean;
     startTurn?: number;
     isCancelled?: () => boolean;
+    priorState?: RunnerState | null;
   }
 ): Promise<number> {
   const logFn = hooks?.log ?? ((msg: string) => console.log(`[runner] ${msg}`));
@@ -854,6 +961,31 @@ export async function runHeadlessLoop(
   const requireReview =
     hooks?.requireReview ??
     loadBrainSettings(path.resolve(import.meta.dir, "..")).review.enabled;
+
+  if (cfg.resume && hooks?.priorState) {
+    const currentSnapshot = buildRunnerConfigSnapshot({
+      workspace: cfg.workspace,
+      goal: cfg.goal,
+      verifyCmd: cfg.verifyCmd,
+      maxTurns: cfg.maxTurns,
+      thinkModel: cfg.thinkModel,
+      codeModel: cfg.codeModel,
+    });
+    const binding = validateResumeConfigBinding(hooks.priorState, currentSnapshot, {
+      forceResume: cfg.forceResume,
+    });
+    if (!binding.ok) {
+      logFn(
+        `Resume config mismatch (${binding.mismatches.join(", ")}); pass --force-resume to override.`
+      );
+      return RUNNER_EXIT_CODES.ERROR;
+    }
+    if (binding.mismatches.length > 0 && cfg.forceResume) {
+      logFn(
+        `Warning: --force-resume overriding config mismatches (${binding.mismatches.join(", ")}).`
+      );
+    }
+  }
 
   const startTurn = Math.max(1, Math.floor(hooks?.startTurn ?? 1));
   const turnLimit = cfg.maxTurns === "unlimited" ? Number.POSITIVE_INFINITY : cfg.maxTurns;
@@ -1113,14 +1245,35 @@ async function main() {
   const logPath = path.join(orchDir, "history", "runner.log");
   const runId = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
+  const currentSnapshot = buildRunnerConfigSnapshot({
+    workspace: cfg.workspace,
+    goal: cfg.goal,
+    verifyCmd: cfg.verifyCmd,
+    maxTurns: cfg.maxTurns,
+    thinkModel: cfg.thinkModel,
+    codeModel: cfg.codeModel,
+  });
+  const currentConfigHash = computeRunnerConfigHash(currentSnapshot);
+
   let startTurn = 1;
   let priorStartedAt = new Date().toISOString();
+  let priorState: RunnerState | null = null;
   if (cfg.resume) {
     try {
-      const prior = loadRunnerState(statePath, cfg.workspace);
-      startTurn = resolveResumeStartTurn(prior);
-      if (prior?.startedAt) {
-        priorStartedAt = prior.startedAt;
+      priorState = loadRunnerState(statePath, cfg.workspace);
+      const binding = validateResumeConfigBinding(priorState, currentSnapshot, {
+        forceResume: cfg.forceResume,
+      });
+      if (!binding.ok) {
+        console.error(
+          `[brain-runner] Cannot resume: config mismatch (${binding.mismatches.join(", ")}). Pass --force-resume to override.`
+        );
+        process.exitCode = RUNNER_EXIT_CODES.ERROR;
+        return;
+      }
+      startTurn = resolveResumeStartTurn(priorState);
+      if (priorState?.startedAt) {
+        priorStartedAt = priorState.startedAt;
       }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -1156,6 +1309,8 @@ async function main() {
     verifyCmd: cfg.verifyCmd,
     startedAt: priorStartedAt,
     updatedAt: new Date().toISOString(),
+    configSnapshot: currentSnapshot,
+    configHash: currentConfigHash,
   };
 
   const persistState = (patch: Partial<RunnerState>) => {
@@ -1226,6 +1381,7 @@ async function main() {
       persistState,
       startTurn,
       isCancelled: () => shuttingDown,
+      priorState,
     });
     process.exitCode = exitCode;
   } catch (err) {
