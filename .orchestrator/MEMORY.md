@@ -1,0 +1,38 @@
+# Project Memory
+
+## Project Stack
+- **Runtime**: Bun (`>= 1.1`) + Node.js (`>= 20`, for OmniRoute runtime) across Windows, Linux, and macOS
+- **Cross-Platform Helpers**: `scripts/lib/platform.ts`, `scripts/setup.ts` (auto-installs `omniroute` via `bun add` and downloads `AIStudio2API` / `gemini-web2api-go` from GitHub Releases), plus `install.ps1` / `install.sh` one-line installers
+- **Control Panel**: `scripts/control-panel.ts` (`Bun.serve` on `http://127.0.0.1:20129`) + `scripts/control-panel-ui.ts` (`renderControlPanelHtml()` dark/glass UI with guided onboarding & progressive disclosure)
+- **Orchestrator**: OmniRoute (`3.8.54`, local install in `tools/omniroute/`, `http://127.0.0.1:20128`)
+- **Web Providers**:
+  - `AIStudio2API` (`v0.3.16`, `tools/aistudio2api/`, `http://127.0.0.1:2048`, data in `.aistudio2api-data/`)
+  - `gemini-web2api-go` (`v4.33.1`, `tools/gemini-web2api/`, `http://127.0.0.1:8083`, config/DB in `.gemini-web2api-data/`)
+- **Routing Strategy**: Dual-combo Web-first routing inside OmniRoute:
+  - `brain-think`: `gemini-web2api-go` (`gemini-4-neon-thinking`) primary → `AIStudio2API` (`gemini-4-hydrogen`) fallback
+  - `brain-code`: `AIStudio2API` (`gemini-4-hydrogen`) primary → `gemini-web2api-go` (`gemini-4-neon-thinking`) fallback
+  - `brain-combo`: backward-compatible alias (`gemini-4-neon-thinking` → `gemini-4-hydrogen`)
+- **Live Telemetry**: `GET http://127.0.0.1:20129/api/status` aggregates upstream status/telemetry concurrently via `Promise.allSettled` (`2500 ms` timeout) with a `4000 ms` TTL cache + in-flight deduplication (`?fresh=1` bypass) and `routingState` (`PRIMARY` / `FALLBACK` / `UNAVAILABLE`).
+- **MCP Server**: TypeScript (`scripts/brain-mcp.ts`) using `@modelcontextprotocol/sdk` (`StdioServerTransport`) and `zod` (auto-reads `.omniroute-data/mcp-bridge.json`, streams via `streamOmniRouteCompletion` with `5000 ms` MCP progress heartbeats and `300s` timeout, and provides `check_brain_status`, `consult_brain`, and `consult_brain_apply` with `===FILE:===`/`===PATCH:===`, `verifyCmd` auto-repair, and `.orchestrator/history/backups/`).
+- **Headless Runner**: `scripts/brain-runner.ts` executes the full `brain-think → brain-code → verifyCmd` loop outside Antigravity IDE (0% IDE quota).
+
+## Architecture Decisions
+- **Localhost-only binding**: All services bind strictly to `127.0.0.1` (`20129`, `20128`, `2048`, `8083`, `9225` temporary Chrome CDP), never `0.0.0.0`.
+- **Repo-isolated runtime**: All binaries, data dirs (`.omniroute-data/`, `.aistudio2api-data/`, `.gemini-web2api-data/`), temp files (`.tmp-runtime/`), browser login profile (`.tmp-runtime/gemini-login-profile`), logs, and caches stay inside the repository root.
+- **Zero-config MCP bridge**: `control-panel.ts` auto-mints an `antigravity-mcp` key in OmniRoute and writes `.omniroute-data/mcp-bridge.json`; `brain-mcp.ts` reads it automatically without storing secrets in `mcp_config.json`.
+- **File-backed memory loop**: State is passed via `.orchestrator/MEMORY.md`, `.orchestrator/NEXT_TASK.md`, and `handout.md` / `.orchestrator/HANDOUT.md`, with timestamped snapshots archived in `.orchestrator/history/`.
+
+## Active Constraints
+- Keep all runtime downloads, caches, SQLite DBs, and temp files strictly inside the repository root (`.tmp-runtime/`, `.*-data/`, `tools/`).
+- Do NOT log into Google accounts automatically, scrape external browser cookies, or touch Antigravity OAuth/settings.
+- Do NOT enable OmniRoute's built-in admin MCP or MITM/TPROXY modes.
+- Never commit `.env`, `.env.*`, `.*-data/`, `.orchestrator/history/*`, or raw API/admin tokens/passwords/cookies.
+- Strict worker neutrality: workers report objective facts only and never nudge `ORCHESTRATOR_STATUS`.
+
+## Completed Milestones
+- Phases 1–4: Scaffolded MCP server, launchers, Control Panel (`127.0.0.1:20129`), `start.bat`/`stop.bat`, and verified end-to-end `consult_brain` loop.
+- Phases 5–8: Consolidated `.aistudio2api-data/.env` (`FIRST_EVENT_TIMEOUT=15`), added dashboard quota/routing telemetry, cross-repo `.orchestrator/` auto-bootstrap, streaming `consult_brain_apply` with 5s MCP progress heartbeats, and `request_timeout_sec: 300`.
+- Phases 9–10: Built dark/glass `control-panel-ui.ts`, `setup.ps1`/`setup.bat`, dual-combo `brain-think`/`brain-code` routing, `===PATCH:===` surgical diffs, and `verifyCmd` auto-repair.
+- Phases 11–14: Added headless `scripts/brain-runner.ts`, cross-platform `scripts/lib/platform.ts` + `scripts/setup.ts` (GitHub Release binary auto-download), `install.ps1`/`install.sh` one-liners, cached OmniRoute cookie, `idleTimeout: 120`, and AI Studio auth directory sync.
+- Phases 15–16: Enforced strict worker neutrality (`SKILL.md` + `sanitizeWorkerNote`), added `computeComboRoutingState` + `bun test` suite (`scripts/__tests__/brain-system.test.ts`), and completed open-source repo hygiene cleanup.
+- Phase 17: Added MIT `LICENSE` (`Copyright (c) 2026 evinelias`), `"license": "MIT"` in `package.json`, `## License` in `README.md`, and squashed local git history to a single clean public-release commit.

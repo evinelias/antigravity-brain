@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "brain-orchestrator": {
+      "command": "bun",
+      "args": ["run", "scripts/brain-mcp.ts"],
+      "env": {
+        "OMNIROUTE_BASE_URL": "http://127.0.0.1:20128/v1",
+        "OMNIROUTE_API_KEY": "REPLACE_WITH_OMNIROUTE_KEY",
+        "OMNIROUTE_MODEL": "brain-combo"
+      }
+    }
+  }
+}

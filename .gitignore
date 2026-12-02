@@ -1,0 +1,40 @@
+# Environment & Secrets
+.env
+.env.local
+.env.*.local
+*.key
+*.pem
+*secret*
+
+# Orchestrator History & Logs
+.orchestrator/history/*
+!.orchestrator/history/.gitkeep
+
+# Dependencies & Build Artifacts
+node_modules/
+tools/omniroute/node_modules/
+tools/aistudio2api/*.exe
+tools/aistudio2api/*.zip
+tools/aistudio2api/auth/
+tools/aistudio2api/runtime/
+tools/aistudio2api/.env
+tools/gemini-web2api/*.exe
+tools/gemini-web2api/*.zip
+dist/
+.tmp/
+.tmp-install/
+.tmp-runtime/
+.tmp-build/
+
+# OmniRoute & Provider Local Data
+.omniroute-data/
+.aistudio2api-data/
+.gemini-web2api-data/
+
+# Runtime Logs, PIDs & OS Metadata
+*.pid
+*.log
+logs/
+tmp/
+.DS_Store
+Thumbs.db
