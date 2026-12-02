@@ -973,7 +973,7 @@ if (import.meta.main) {
           return Response.json({ ok: false, error: "OmniRoute is offline or authentication failed." }, { status: 503 });
         }
         const authRes = await fetch(
-          `http://127.0.0.1:${OMNIROUTE_PORT}/api/oauth/codex/authorize?redirect_uri=${encodeURIComponent(`http://127.0.0.1:${OMNIROUTE_PORT}/callback`)}`,
+          `http://127.0.0.1:${OMNIROUTE_PORT}/api/oauth/codex/authorize?redirect_uri=${encodeURIComponent("http://localhost:1455/auth/callback")}`,
           { headers: { cookie }, signal: AbortSignal.timeout(5000) }
         );
         if (!authRes.ok) {
