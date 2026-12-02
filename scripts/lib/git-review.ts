@@ -513,9 +513,8 @@ function stripCodeFences(markdown: string): string {
   const out: string[] = [];
   let activeFence: { char: "`" | "~"; len: number } | null = null;
   for (const line of markdown.split(/\r?\n/)) {
-    const trimmed = line.trim();
     if (activeFence) {
-      const closeMatch = trimmed.match(/^(`{3,}|~{3,})\s*$/);
+      const closeMatch = line.match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/);
       if (
         closeMatch &&
         closeMatch[1][0] === activeFence.char &&
@@ -525,7 +524,7 @@ function stripCodeFences(markdown: string): string {
       }
       continue;
     }
-    const openMatch = trimmed.match(/^(`{3,}|~{3,})(.*)$/);
+    const openMatch = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
     if (openMatch) {
       const char = openMatch[1][0] as "`" | "~";
       const info = openMatch[2] ?? "";

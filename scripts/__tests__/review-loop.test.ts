@@ -545,5 +545,24 @@ describe("Phase 39: strict verdict parsing, diff batching, and clean-tree gate",
     expect(parseReviewSummary(mismatchedBacktickFence).verdict).toBe("UNKNOWN");
     expect(parseReviewMetadata(mismatchedBacktickFence).reviewComplete).toBe(false);
     expect(parseReviewMetadata(mismatchedBacktickFence).commitSha).toBeNull();
+
+    const fourSpaceIndentedFence = [
+      "# Independent Commit Review",
+      "    ```ts",
+      "    // 4-space indented code block, not a CommonMark fence opener",
+      `Commit: ${sha}`,
+      "ReviewComplete: true",
+      "ReviewedFiles: 3/3",
+      "Truncated: false",
+      "Verdict: APPROVE",
+    ].join("\n");
+    expect(parseReviewSummary(fourSpaceIndentedFence).verdict).toBe("APPROVE");
+    expect(parseReviewMetadata(fourSpaceIndentedFence)).toEqual({
+      reviewComplete: true,
+      reviewedFileCount: 3,
+      totalFileCount: 3,
+      truncated: false,
+      commitSha: sha,
+    });
   });
 });
