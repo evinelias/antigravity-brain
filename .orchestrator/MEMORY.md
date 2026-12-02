@@ -30,6 +30,7 @@
 - Never commit `.env`, `.env.*`, `.*-data/`, `.orchestrator/history/*`, or raw API/admin tokens/passwords/cookies.
 - Strict worker neutrality: workers report objective facts only and never nudge `ORCHESTRATOR_STATUS`.
 - Auto-Push Policy: After any verified phase commit on a clean branch with a configured `origin` remote, automatically run `git push origin <branch>` on or before consulting the brain (unless `workflow.autoPushOnPhaseComplete` is `false` in `.omniroute-data/brain-settings.json`). Never force-push or push failing/dirty-secret trees.
+- Brain Code Batch Limit: Scope each `consult_brain_apply` call to 1–2 `targetFiles` (with only needed `contextFiles`); do not batch 4+ files in a single call, as `gemini-4-hydrogen` can truncate/omit `<<<SEARCH / ===REPLACE` hunks.
 
 ## Completed Milestones
 - Phases 1–4: Scaffolded MCP server, launchers, Control Panel (`127.0.0.1:20129`), `start.bat`/`stop.bat`, and verified end-to-end `consult_brain` loop.
@@ -56,3 +57,4 @@
 - Phase 34: Added ranked `selectReviewComboTargets()` (Tier 1 `gpt-6.2-sol-medium` → Tier 2 `gpt-6-luna-high` / `gpt-5.6-terra` / `gpt-6-luna-medium` → Tier 3 `codex-auto-review` → Tier 4 catch-all `[P1]` guard), `review.reviewerModel` (`"auto"` or pinned `codex/*`), and live Reviewer Target Model picker + active chain display in Control Panel UI.
 - Phase 35: Modularized Control Panel UI into `scripts/ui/styles.ts`, `scripts/ui/sections.ts`, `scripts/ui/client.ts` + thin `scripts/control-panel-ui.ts` facade with accessible 4-view sidebar navigation (`#overview`, `#quotas`, `#routing`, `#settings`), exposed additive `quotas.geminiWeb` & `quotas.codex` via `extractProviderQuotas()` in `scripts/control-panel.ts` (zero extra polling), and added `scripts/__tests__/control-panel-ui.test.ts`.
 - Phase 36: Synced `README.md`, `.agents/skills/brain-orchestrator/SKILL.md`, and active sections of `.orchestrator/MEMORY.md` with Phases 32–35 (removed stale AI Studio/`2048`/Brain 2.0 `--protocol` references and documented modular 4-view Control Panel, unified quotas, `brain-review`, and `review_commit`).
+- Phase 37: Fixed `parseReviewSummary` placeholder counting in `scripts/lib/git-review.ts`, added `extractReviewCommitSha` & `evaluateUnanimousDoneGate` enforcing unanimous Neon + ChatGPT `DONE` agreement across `scripts/brain-mcp.ts` and `scripts/brain-runner.ts`, codified the rigid 4-role loop in `.agents/skills/brain-orchestrator/SKILL.md`, and added regression tests in `scripts/__tests__/review-loop.test.ts`.

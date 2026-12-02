@@ -7,6 +7,8 @@ import { computeSettingsRestartRequired, selectReviewComboTargets } from "../con
 import { renderControlPanelHtml } from "../control-panel-ui.ts";
 import {
   collectCommitReviewBundle,
+  evaluateUnanimousDoneGate,
+  extractReviewCommitSha,
   normalizeGitHubCommitUrl,
   parseReviewSummary,
 } from "../lib/git-review.ts";
@@ -209,5 +211,107 @@ describe("Phase 34: selectReviewComboTargets ranked selection & [P1] empty-combo
       "codex/gpt-5.6-terra",
       "codex/codex-auto-review",
     ]);
+  });
+});
+
+describe("Phase 37: REVIEW.md placeholder parser & unanimous DONE gate", () => {
+  test("ignores None./N/A placeholders under severity headings and counts real findings", () => {
+    const emptyReview = [
+      "# Independent Commit Review",
+      "- **Commit**: `a238e1cee5c0650aea5d2f917615a14d3c894a11` (a238e1c)",
+      "## Verdict",
+      "APPROVE_WITH_NOTES",
+      "## Findings",
+      "### [P0]",
+      "None.",
+      "### [P1]",
+      "- None.",
+      "### [P2]",
+      "* N/A",
+    ].join("\n");
+    expect(parseReviewSummary(emptyReview)).toEqual({
+      verdict: "APPROVE_WITH_NOTES",
+      p0Count: 0,
+      p1Count: 0,
+      p2Count: 0,
+    });
+    expect(extractReviewCommitSha(emptyReview)).toBe("a238e1cee5c0650aea5d2f917615a14d3c894a11");
+
+    const realFindings = [
+      "## Verdict",
+      "CHANGES_RECOMMENDED",
+      "## Findings",
+      "### [P0]",
+      "1. Auth bypass on admin route",
+      "### [P1]",
+      "- Missing null check in parser",
+      "- Unbounded retry loop",
+      "### [P2]",
+      "None found.",
+    ].join("\n");
+    expect(parseReviewSummary(realFindings)).toEqual({
+      verdict: "CHANGES_RECOMMENDED",
+      p0Count: 1,
+      p1Count: 2,
+      p2Count: 0,
+    });
+  });
+
+  test("evaluateUnanimousDoneGate enforces unanimous Neon + ChatGPT DONE agreement", () => {
+    const sha = "a238e1cee5c0650aea5d2f917615a14d3c894a11";
+    expect(
+      evaluateUnanimousDoneGate(
+        "DONE",
+        { verdict: "APPROVED", p0Count: 0, p1Count: 0, commitSha: sha },
+        { expectedCommitSha: sha }
+      )
+    ).toEqual({ effectiveStatus: "DONE", doneBlockedByReview: false, reason: null });
+
+    expect(
+      evaluateUnanimousDoneGate(
+        "DONE",
+        { verdict: "APPROVE_WITH_NOTES", p0Count: 0, p1Count: 0, commitSha: sha },
+        { expectedCommitSha: "a238e1c" }
+      )
+    ).toEqual({ effectiveStatus: "DONE", doneBlockedByReview: false, reason: null });
+
+    const blockedP1 = evaluateUnanimousDoneGate(
+      "DONE",
+      { verdict: "APPROVE_WITH_NOTES", p0Count: 0, p1Count: 1, commitSha: sha },
+      { expectedCommitSha: sha }
+    );
+    expect(blockedP1.effectiveStatus).toBe("CONTINUE");
+    expect(blockedP1.doneBlockedByReview).toBe(true);
+
+    const blockedVerdict = evaluateUnanimousDoneGate(
+      "DONE",
+      { verdict: "REQUEST_CHANGES", p0Count: 0, p1Count: 0, commitSha: sha },
+      { expectedCommitSha: sha }
+    );
+    expect(blockedVerdict.effectiveStatus).toBe("CONTINUE");
+    expect(blockedVerdict.doneBlockedByReview).toBe(true);
+
+    const blockedMissing = evaluateUnanimousDoneGate("DONE", null, { expectedCommitSha: sha });
+    expect(blockedMissing.effectiveStatus).toBe("CONTINUE");
+    expect(blockedMissing.doneBlockedByReview).toBe(true);
+
+    const blockedMismatch = evaluateUnanimousDoneGate(
+      "DONE",
+      { verdict: "APPROVED", p0Count: 0, p1Count: 0, commitSha: "1111111" },
+      { expectedCommitSha: sha }
+    );
+    expect(blockedMismatch.effectiveStatus).toBe("CONTINUE");
+    expect(blockedMismatch.doneBlockedByReview).toBe(true);
+
+    expect(evaluateUnanimousDoneGate("CONTINUE", null)).toEqual({
+      effectiveStatus: "CONTINUE",
+      doneBlockedByReview: false,
+      reason: null,
+    });
+    expect(evaluateUnanimousDoneGate("NEED_HUMAN", null)).toEqual({
+      effectiveStatus: "NEED_HUMAN",
+      doneBlockedByReview: false,
+      reason: null,
+    });
   });
 });

@@ -368,6 +368,34 @@ export interface McpClientLike {
   ): Promise<unknown>;
 }
 
+function checkRunnerReviewGate(workspace: string, requireReview: boolean) {
+  if (!requireReview) {
+    return evaluateUnanimousDoneGate("DONE", null, { requireReview: false });
+  }
+  const reviewPath = path.join(workspace, ".orchestrator", "REVIEW.md");
+  const reviewSummary = fs.existsSync(reviewPath)
+    ? parseReviewSummary(fs.readFileSync(reviewPath, "utf8"))
+    : null;
+  let headSha: string | undefined;
+  try {
+    const rev = spawnSync("git", ["rev-parse", "--verify", "HEAD^{commit}"], {
+      cwd: workspace,
+      shell: false,
+      encoding: "utf8",
+      timeout: 5000,
+    });
+    if (rev.status === 0 && rev.stdout?.trim()) {
+      headSha = rev.stdout.trim();
+    }
+  } catch {
+    // Non-git workspace
+  }
+  return evaluateUnanimousDoneGate("DONE", reviewSummary, {
+    expectedCommitSha: headSha,
+    requireReview: true,
+  });
+}
+
 export async function runHeadlessLoop(
   cfg: RunnerConfig,
   client: McpClientLike,
@@ -375,10 +403,14 @@ export async function runHeadlessLoop(
   hooks?: {
     log?: (msg: string) => void;
     persistState?: (patch: Partial<RunnerState>) => void;
+    requireReview?: boolean;
   }
 ): Promise<number> {
   const logFn = hooks?.log ?? ((msg: string) => console.log(`[runner] ${msg}`));
   const persistFn = hooks?.persistState ?? (() => {});
+  const requireReview =
+    hooks?.requireReview ??
+    loadBrainSettings(path.resolve(import.meta.dir, "..")).review.enabled;
 
   const turnLimit = cfg.maxTurns === "unlimited" ? Number.POSITIVE_INFINITY : cfg.maxTurns;
   for (let turn = 1; turn <= turnLimit; turn++) {

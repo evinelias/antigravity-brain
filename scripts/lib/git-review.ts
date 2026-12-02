@@ -184,11 +184,205 @@ export function buildReviewerUserPrompt(bundle: CommitReviewBundle): string {
   return lines.join("\n");
 }
 
+const NEGATIVE_PLACEHOLDER_RE =
+  /^(?:none|n\/a|na|nil|no\s+findings|no\s+issues|no\s+p[012]\s+findings|no\s+p[012]\s+issues|none\s+found)\.?$/i;
+
+function isEmptyOrNegativeFindingLine(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed || trimmed === "---" || /^#{1,6}\s/.test(trimmed) || /^```/.test(trimmed)) {
+    return true;
+  }
+  const stripped = trimmed
+    .replace(/^(?:[-*+•]|\d+[.)])\s+/, "")
+    .replace(/^(?:\*\*|__)(.*?)(?:\*\*|__)$/, "$1")
+    .trim();
+  if (!stripped) {
+    return true;
+  }
+  return NEGATIVE_PLACEHOLDER_RE.test(stripped);
+}
+
+function normalizeParsedVerdict(raw?: string): string {
+  if (!raw) return "UNKNOWN";
+  const upper = raw.toUpperCase();
+  if (upper === "APPROVED") return "APPROVE";
+  if (upper === "REQUEST_CHANGES") return "CHANGES_RECOMMENDED";
+  return upper;
+}
+
+function isApprovingVerdict(verdict: string): boolean {
+  const upper = verdict.trim().toUpperCase();
+  return upper === "APPROVE" || upper === "APPROVED" || upper === "APPROVE_WITH_NOTES";
+}
+
+export function extractReviewCommitSha(markdown: string): string | null {
+  const patterns = [
+    /-\s*\*\*SHA\*\*:\s*`?([0-9a-fA-F]{7,40})`?/i,
+    /-\s*\*\*Commit(?:\s+SHA)?\*\*:\s*`?([0-9a-fA-F]{7,40})`?/i,
+    /^#+\s*.*?\bcommit\b[\s:`(-]+([0-9a-fA-F]{7,40})\b/im,
+    /\b(?:commit|sha)\s*:\s*`?([0-9a-fA-F]{7,40})`?/i,
+  ];
+  for (const re of patterns) {
+    const match = markdown.match(re);
+    if (match?.[1]) {
+      return match[1].toLowerCase();
+    }
+  }
+  return null;
+}
+
 export function parseReviewSummary(markdown: string): ParsedReviewSummary {
-  const verdictMatch = markdown.match(/##\s*Verdict[\s\S]{0,120}?\b(APPROVE_WITH_NOTES|CHANGES_RECOMMENDED|APPROVE)\b/i);
-  const verdict = verdictMatch ? verdictMatch[1].toUpperCase() : "UNKNOWN";
-  const p0Count = (markdown.match(/\[P0\]/gi) ?? []).length;
-  const p1Count = (markdown.match(/\[P1\]/gi) ?? []).length;
-  const p2Count = (markdown.match(/\[P2\]/gi) ?? []).length;
-  return { verdict, p0Count, p1Count, p2Count };
+  const verdictMatch = markdown.match(
+    /##\s*Verdict[\s\S]{0,160}?\b(APPROVE_WITH_NOTES|CHANGES_RECOMMENDED|REQUEST_CHANGES|APPROVED|APPROVE)\b/i
+  );
+  const verdict = normalizeParsedVerdict(verdictMatch?.[1]);
+
+  const counts = { P0: 0, P1: 0, P2: 0 };
+  const lines = markdown.split(/\r?\n/);
+  let currentBucket: "P0" | "P1" | "P2" | null = null;
+  let inFindingsSection = false;
+  let inCodeFence = false;
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (/^```/.test(trimmed)) {
+      inCodeFence = !inCodeFence;
+      continue;
+    }
+    if (inCodeFence) {
+      continue;
+    }
+
+    const headingMatch = trimmed.match(/^(#{1,6})\s+(.*)$/);
+    if (headingMatch) {
+      const level = headingMatch[1].length;
+      const headingText = headingMatch[2].trim();
+
+      if (level <= 2) {
+        inFindingsSection = /^findings\b/i.test(headingText);
+      }
+
+      const bucketHeading = headingText.match(/\[(P[012])\]/i);
+      if (bucketHeading) {
+        const key = bucketHeading[1].toUpperCase() as "P0" | "P1" | "P2";
+        currentBucket = key;
+        const remainder = headingText.replace(/\[P[012]\]/i, "").replace(/^[:\s-]+/, "").trim();
+        if (remainder && !isEmptyOrNegativeFindingLine(remainder) && !/^(critical|bug|minor|findings|issues)\b/i.test(remainder)) {
+          counts[key] += 1;
+        }
+        continue;
+      }
+
+      if (level <= 2) {
+        currentBucket = null;
+      } else if (currentBucket) {
+        currentBucket = null;
+      }
+      continue;
+    }
+
+    if (currentBucket) {
+      if (isEmptyOrNegativeFindingLine(trimmed)) {
+        continue;
+      }
+      const isListItem = /^(?:[-*+•]|\d+[.)])\s+/.test(trimmed);
+      if (isListItem) {
+        const inlineTag = trimmed.match(/\[(P[012])\]/i);
+        const targetKey = inlineTag ? (inlineTag[1].toUpperCase() as "P0" | "P1" | "P2") : currentBucket;
+        const contentAfterTag = trimmed
+          .replace(/^(?:[-*+•]|\d+[.)])\s+/, "")
+          .replace(/\[P[012]\]\s*:?\s*/i, "")
+          .trim();
+        if (!isEmptyOrNegativeFindingLine(contentAfterTag)) {
+          counts[targetKey] += 1;
+        }
+      }
+      continue;
+    }
+
+    const inlineMatch = trimmed.match(/^(?:[-*+•]|\d+[.)])?\s*(?:\*\*|__)?\[(P[012])\](?:\*\*|__)?\s*:?\s*(.*)$/i);
+    if (inlineMatch) {
+      const key = inlineMatch[1].toUpperCase() as "P0" | "P1" | "P2";
+      const rest = inlineMatch[2].trim();
+      if (!isEmptyOrNegativeFindingLine(rest)) {
+        counts[key] += 1;
+      }
+    } else if (inFindingsSection && isEmptyOrNegativeFindingLine(trimmed)) {
+      continue;
+    }
+  }
+
+  return {
+    verdict,
+    p0Count: counts.P0,
+    p1Count: counts.P1,
+    p2Count: counts.P2,
+  };
+}
+
+function commitShaMatches(expected: string, actual: string): boolean {
+  const exp = expected.trim().toLowerCase();
+  const act = actual.trim().toLowerCase();
+  if (!exp || !act) return false;
+  return exp === act || act.startsWith(exp) || exp.startsWith(act);
+}
+
+export function evaluateUnanimousDoneGate(
+  brainStatus: "CONTINUE" | "DONE" | "NEED_HUMAN",
+  reviewSummary: ReviewGateSummary | null,
+  opts?: { expectedCommitSha?: string; requireReview?: boolean; reviewCommitSha?: string | null }
+): UnanimousDoneGateResult {
+  if (brainStatus !== "DONE") {
+    return { effectiveStatus: brainStatus, doneBlockedByReview: false, reason: null };
+  }
+
+  if (opts?.requireReview === false) {
+    return { effectiveStatus: "DONE", doneBlockedByReview: false, reason: null };
+  }
+
+  if (!reviewSummary) {
+    return {
+      effectiveStatus: "CONTINUE",
+      doneBlockedByReview: true,
+      reason: "Post-commit review summary is missing.",
+    };
+  }
+
+  const actualCommitSha = reviewSummary.commitSha ?? opts?.reviewCommitSha ?? null;
+  if (opts?.expectedCommitSha) {
+    if (!actualCommitSha) {
+      return {
+        effectiveStatus: "CONTINUE",
+        doneBlockedByReview: true,
+        reason: `Review summary is missing commit SHA (expected ${opts.expectedCommitSha.slice(0, 7)}).`,
+      };
+    }
+    if (!commitShaMatches(opts.expectedCommitSha, actualCommitSha)) {
+      return {
+        effectiveStatus: "CONTINUE",
+        doneBlockedByReview: true,
+        reason: `Review commit SHA (${actualCommitSha.slice(0, 7)}) does not match expected commit (${opts.expectedCommitSha.slice(0, 7)}).`,
+      };
+    }
+  }
+
+  if (!isApprovingVerdict(reviewSummary.verdict)) {
+    return {
+      effectiveStatus: "CONTINUE",
+      doneBlockedByReview: true,
+      reason: `Review verdict is ${reviewSummary.verdict} (requires APPROVE or APPROVE_WITH_NOTES).`,
+    };
+  }
+
+  const p0 = reviewSummary.p0Count ?? reviewSummary.p0 ?? 0;
+  const p1 = reviewSummary.p1Count ?? reviewSummary.p1 ?? 0;
+  if (p0 > 0 || p1 > 0) {
+    return {
+      effectiveStatus: "CONTINUE",
+      doneBlockedByReview: true,
+      reason: `Review reported blocking findings (P0: ${p0}, P1: ${p1}).`,
+    };
+  }
+
+  return { effectiveStatus: "DONE", doneBlockedByReview: false, reason: null };
 }
