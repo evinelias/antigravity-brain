@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import crypto from "node:crypto";
+import fs from "node:fs";
 import path from "node:path";
 import {
   evaluateStopGuardrail,
@@ -8,7 +10,15 @@ import {
   resolveSafeTargetPath,
   sanitizeWorkerNote,
 } from "../brain-mcp.ts";
+import {
+  DEFAULT_MAX_TURNS,
+  filterExistingContextFiles,
+  parseApplyResult,
+  parseArgs as parseRunnerArgs,
+} from "../brain-runner.ts";
 import { computeComboRoutingState } from "../control-panel.ts";
+import { exeName, resolveProviderBinary } from "../lib/platform.ts";
+import { verifySha256 } from "../setup.ts";
 
 describe("brain-mcp stop guardrails & status parsing", () => {
   test("parses valid trailing ORCHESTRATOR_STATUS lines", () => {
@@ -114,5 +124,143 @@ describe("file/patch parsing & path safety", () => {
     expect(() => resolveSafeTargetPath(root, "C:\\temp\\bad.ts")).toThrow();
     expect(() => resolveSafeTargetPath(root, ".env")).toThrow();
     expect(() => resolveSafeTargetPath(root, ".git/config")).toThrow();
+  });
+
+  test("canonical symlink validation blocks workspace escapes", () => {
+    const baseDir = path.resolve(".tmp-runtime", `test-symlinks-${Date.now()}`);
+    const wsDir = path.join(baseDir, "workspace");
+    const outsideDir = path.join(baseDir, "outside");
+    const outsideFile = path.join(outsideDir, "secret.txt");
+
+    fs.mkdirSync(path.join(wsDir, "src"), { recursive: true });
+    fs.mkdirSync(outsideDir, { recursive: true });
+    fs.writeFileSync(path.join(wsDir, "src", "inside.txt"), "ok\n", "utf8");
+    fs.writeFileSync(outsideFile, "outside\n", "utf8");
+
+    try {
+      expect(resolveSafeTargetPath(wsDir, "src/inside.txt")).toBe(
+        path.join(fs.realpathSync(wsDir), "src", "inside.txt")
+      );
+      expect(resolveSafeTargetPath(wsDir, "src/new-dir/new-file.ts")).toBe(
+        path.join(fs.realpathSync(wsDir), "src", "new-dir", "new-file.ts")
+      );
+
+      // Directory junction/symlink pointing outside workspace
+      const linkedDir = path.join(wsDir, "linked-out");
+      fs.symlinkSync(outsideDir, linkedDir, process.platform === "win32" ? "junction" : "dir");
+      expect(() => resolveSafeTargetPath(wsDir, "linked-out/secret.txt")).toThrow();
+      expect(() => resolveSafeTargetPath(wsDir, "linked-out/new-file.txt")).toThrow();
+
+      // File symlink & dangling symlink pointing outside workspace (when permitted by OS)
+      try {
+        const linkedFile = path.join(wsDir, "linked-file.txt");
+        fs.symlinkSync(outsideFile, linkedFile, "file");
+        expect(() => resolveSafeTargetPath(wsDir, "linked-file.txt")).toThrow();
+
+        const danglingLink = path.join(wsDir, "dangling-out.txt");
+        fs.symlinkSync(path.join(outsideDir, "missing.txt"), danglingLink, "file");
+        expect(() => resolveSafeTargetPath(wsDir, "dangling-out.txt")).toThrow();
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code !== "EPERM" && code !== "EACCES") {
+          throw err;
+        }
+      }
+    } finally {
+      fs.rmSync(baseDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("brain-runner contextFiles, result parsing, and turn limits", () => {
+  test("filterExistingContextFiles includes only files present on disk", () => {
+    const wsDir = path.resolve(".tmp-runtime", `test-runner-ctx-${Date.now()}`);
+    fs.mkdirSync(path.join(wsDir, ".orchestrator"), { recursive: true });
+    fs.writeFileSync(path.join(wsDir, ".orchestrator", "NEXT_TASK.md"), "# Task\n", "utf8");
+    try {
+      expect(
+        filterExistingContextFiles(wsDir, [".orchestrator/NEXT_TASK.md", ".orchestrator/HANDOUT.md"])
+      ).toEqual([".orchestrator/NEXT_TASK.md"]);
+    } finally {
+      fs.rmSync(wsDir, { recursive: true, force: true });
+    }
+  });
+
+  test("parseApplyResult detects PASS, FAIL, SKIPPED, isError, and NEED_HUMAN", () => {
+    const passRes = parseApplyResult({
+      content: [{ type: "text", text: "AppliedCount: 2\nVerifyStatus: PASS\nORCHESTRATOR_STATUS: CONTINUE" }],
+    });
+    expect(passRes.verifyStatus).toBe("PASS");
+    expect(passRes.appliedCount).toBe(2);
+    expect(passRes.shouldHalt).toBe(false);
+
+    const skippedRes = parseApplyResult({
+      content: [{ type: "text", text: "AppliedCount: 1\nVerifyStatus: SKIPPED" }],
+    });
+    expect(skippedRes.verifyStatus).toBe("SKIPPED");
+    expect(skippedRes.shouldHalt).toBe(false);
+
+    const failRes = parseApplyResult({
+      content: [{ type: "text", text: "AppliedCount: 1\nVerifyStatus: FAIL" }],
+    });
+    expect(failRes.shouldHalt).toBe(true);
+    expect(failRes.haltReason).toBe("VERIFY_FAILED");
+
+    const errRes = parseApplyResult({
+      isError: true,
+      content: [{ type: "text", text: "Tool failed" }],
+    });
+    expect(errRes.shouldHalt).toBe(true);
+    expect(errRes.haltReason).toBe("APPLY_TOOL_ERROR");
+
+    const humanRes = parseApplyResult({
+      content: [{ type: "text", text: "AppliedCount: 0\nVerifyStatus: SKIPPED\nORCHESTRATOR_STATUS: NEED_HUMAN" }],
+    });
+    expect(humanRes.needHuman).toBe(true);
+    expect(humanRes.shouldHalt).toBe(true);
+    expect(humanRes.haltReason).toBe("NEED_HUMAN");
+  });
+
+  test("parseArgs defaults to finite maxTurns and validates positive integers", () => {
+    const defaults = parseRunnerArgs([]);
+    expect(defaults.maxTurns).toBe(DEFAULT_MAX_TURNS);
+    expect(defaults.maxTurns).toBeGreaterThan(0);
+
+    expect(parseRunnerArgs(["--max-turns", "4"]).maxTurns).toBe(4);
+    expect(() => parseRunnerArgs(["--max-turns", "0"])).toThrow();
+  });
+});
+
+describe("platform & setup hardening", () => {
+  test("resolveProviderBinary prefers arch-specific binary when present", () => {
+    const repoDir = path.resolve(".tmp-runtime", `test-platform-${Date.now()}`);
+    const archDir = path.join(repoDir, "tools", "aistudio2api", `${process.platform}-${process.arch}`);
+    const archBin = path.join(archDir, exeName("aistudio2api"));
+    fs.mkdirSync(archDir, { recursive: true });
+    fs.writeFileSync(archBin, "bin", "utf8");
+    try {
+      expect(resolveProviderBinary(repoDir, "aistudio2api", "aistudio2api")).toBe(archBin);
+      expect(resolveProviderBinary(repoDir, "gemini-web2api", "gemini-web2api-go")).toBe(
+        path.join(repoDir, "tools", "gemini-web2api", exeName("gemini-web2api-go"))
+      );
+    } finally {
+      fs.rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  test("verifySha256 validates matching and mismatched digests", () => {
+    const tmpDir = path.resolve(".tmp-runtime", `test-sha-${Date.now()}`);
+    const filePath = path.join(tmpDir, "sample.bin");
+    fs.mkdirSync(tmpDir, { recursive: true });
+    fs.writeFileSync(filePath, "hello-antigravity-brain", "utf8");
+    const expected = crypto.createHash("sha256").update("hello-antigravity-brain").digest("hex");
+    try {
+      expect(verifySha256(filePath, expected)).toBe(true);
+      expect(verifySha256(filePath, `sha256:${expected.toUpperCase()}`)).toBe(true);
+      expect(verifySha256(filePath, "0".repeat(64))).toBe(false);
+      expect(verifySha256(filePath, "not-hex")).toBe(false);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

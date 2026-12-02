@@ -81,7 +81,7 @@ The headless runner maintains file-backed memory in `.orchestrator/` (`MEMORY.md
      ```
 2. Open **`[http://127.0.0.1:20129](http://127.0.0.1:20129)`** and follow the **1–2–3 Guided Setup** to connect your **Secondary Google Account B** for Gemini Web and AI Studio.
 3. Start orchestrating:
-   - **Headless (0% IDE quota)**: Run `bun run scripts/brain-runner.ts --goal "..." --verify "..."`.
+   - **Headless (0% IDE quota)**: Run `bun run scripts/brain-runner.ts --goal "..." --verify "..." --max-turns 10` (defaults to `--max-turns 10`).
    - **Inside Antigravity IDE**: Click **Refresh** under **Manage MCP Servers**, then invoke `/brain-orchestrator` in any workspace.
 
 ## Security & Privacy

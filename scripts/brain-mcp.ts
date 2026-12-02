@@ -1,7 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, writeFileSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
@@ -429,6 +429,48 @@ function normalizeRelPosix(rel: string): string {
   return rel.replace(/\\/g, "/").replace(/^\.\//, "");
 }
 
+function isWithinCanonicalRoot(canonicalRoot: string, candidatePath: string): boolean {
+  const rel = path.relative(canonicalRoot, candidatePath);
+  return Boolean(rel) && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
+function canonicalizeWithNearestAncestor(targetPath: string): string {
+  const trail: string[] = [];
+  let cursor = targetPath;
+  while (true) {
+    try {
+      const st = lstatSync(cursor);
+      if (st.isSymbolicLink()) {
+        try {
+          const real = realpathSync(cursor);
+          return trail.length > 0 ? path.join(real, ...trail) : real;
+        } catch {
+          const linkTarget = readlinkSync(cursor);
+          const resolvedLink = path.resolve(path.dirname(cursor), linkTarget);
+          if (resolvedLink === cursor) {
+            throw new Error(`Self-referential symlink blocked: ${targetPath}`);
+          }
+          const canonicalLink = canonicalizeWithNearestAncestor(resolvedLink);
+          return trail.length > 0 ? path.join(canonicalLink, ...trail) : canonicalLink;
+        }
+      }
+      const real = realpathSync(cursor);
+      return trail.length > 0 ? path.join(real, ...trail) : real;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code && code !== "ENOENT") {
+        throw err;
+      }
+      const parent = path.dirname(cursor);
+      if (parent === cursor) {
+        return trail.length > 0 ? path.join(cursor, ...trail) : cursor;
+      }
+      trail.unshift(path.basename(cursor));
+      cursor = parent;
+    }
+  }
+}
+
 export function resolveSafeTargetPath(
   workspaceRoot: string,
   relPath: string,
@@ -449,6 +491,12 @@ export function resolveSafeTargetPath(
   const relFromRoot = path.relative(absRoot, absTarget);
   if (!relFromRoot || relFromRoot.startsWith("..") || path.isAbsolute(relFromRoot)) {
     throw new Error(`Path escapes workspace root: ${trimmed}`);
+  }
+
+  const canonicalRoot = existsSync(absRoot) ? realpathSync(absRoot) : absRoot;
+  const canonicalTarget = canonicalizeWithNearestAncestor(absTarget);
+  if (!isWithinCanonicalRoot(canonicalRoot, canonicalTarget)) {
+    throw new Error(`Symlink or canonical path escapes workspace root: ${trimmed}`);
   }
 
   const relNorm = normalizeRelPosix(relFromRoot);

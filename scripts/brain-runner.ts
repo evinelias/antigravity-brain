@@ -3,11 +3,13 @@ import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
-interface RunnerConfig {
+export const DEFAULT_MAX_TURNS = 10;
+
+export interface RunnerConfig {
   workspace: string;
   goal?: string;
   verifyCmd?: string;
-  maxTurns?: number;
+  maxTurns: number;
   maxRepair: number;
   thinkModel: string;
   codeModel: string;
@@ -44,9 +46,10 @@ function redactSecrets(input: string): string {
     .replace(/((?:api[_-]?key|token|secret|password|cookie)\s*[:=]\s*["']?)[^\s"',;]+/gi, "$1[REDACTED]");
 }
 
-function parseArgs(argv: string[]): RunnerConfig {
+export function parseArgs(argv: string[]): RunnerConfig {
   const cfg: RunnerConfig = {
     workspace: process.cwd(),
+    maxTurns: DEFAULT_MAX_TURNS,
     maxRepair: 2,
     thinkModel: "brain-think",
     codeModel: "brain-code",
@@ -64,19 +67,83 @@ function parseArgs(argv: string[]): RunnerConfig {
     else if (arg === "--verify" || arg === "--verify-cmd") cfg.verifyCmd = next();
     else if (arg === "--maxTurns" || arg === "--max-turns") {
       const n = Number(next());
-      if (Number.isFinite(n) && n > 0) cfg.maxTurns = Math.floor(n);
+      if (!Number.isFinite(n) || n <= 0) {
+        throw new Error(`Invalid --max-turns value: must be a positive integer`);
+      }
+      cfg.maxTurns = Math.floor(n);
     } else if (arg === "--maxRepair" || arg === "--max-repair") {
       const n = Number(next());
-      if (Number.isFinite(n) && n >= 0) cfg.maxRepair = Math.floor(n);
+      if (!Number.isFinite(n) || n < 0) {
+        throw new Error(`Invalid --max-repair value: must be a non-negative integer`);
+      }
+      cfg.maxRepair = Math.floor(n);
     } else if (arg === "--thinkModel" || arg === "--think-model") cfg.thinkModel = next();
     else if (arg === "--codeModel" || arg === "--code-model") cfg.codeModel = next();
     else if (arg === "--dryRun" || arg === "--dry-run") cfg.dryRun = true;
     else if (arg === "--help" || arg === "-h") {
-      console.log("Usage: bun run scripts/brain-runner.ts [--workspace <dir>] [--goal <text>] [--verify <cmd>] [--maxTurns <n>] [--maxRepair <n>] [--thinkModel <id>] [--codeModel <id>] [--dryRun]");
+      console.log(
+        `Usage: bun run scripts/brain-runner.ts [--workspace <dir>] [--goal <text>] [--verify <cmd>] [--maxTurns <n> (default: ${DEFAULT_MAX_TURNS})] [--maxRepair <n>] [--thinkModel <id>] [--codeModel <id>] [--dryRun]`
+      );
       process.exit(0);
     }
   }
   return cfg;
+}
+
+export function filterExistingContextFiles(
+  workspace: string,
+  candidates: string[] = [".orchestrator/NEXT_TASK.md", ".orchestrator/HANDOUT.md"]
+): string[] {
+  return candidates.filter((rel) => fs.existsSync(path.join(workspace, rel)));
+}
+
+export interface ParsedApplyResult {
+  rawText: string;
+  isError: boolean;
+  verifyStatus: "PASS" | "FAIL" | "SKIPPED" | "UNKNOWN";
+  appliedCount: number | null;
+  needHuman: boolean;
+  shouldHalt: boolean;
+  haltReason?: string;
+}
+
+export function parseApplyResult(result: unknown): ParsedApplyResult {
+  const res = result as { isError?: boolean; structuredContent?: Record<string, unknown> } | null | undefined;
+  const rawText = extractTextContent(result);
+  const structured = res?.structuredContent;
+  const isError = Boolean(res?.isError);
+
+  const verifyMatch = rawText.match(/VerifyStatus\s*:\s*(PASS|FAIL|SKIPPED)/i);
+  const verifyRaw = String(structured?.verifyStatus ?? verifyMatch?.[1] ?? "UNKNOWN").toUpperCase();
+  const verifyStatus: ParsedApplyResult["verifyStatus"] =
+    verifyRaw === "PASS" || verifyRaw === "FAIL" || verifyRaw === "SKIPPED" ? verifyRaw : "UNKNOWN";
+
+  const appliedMatch = rawText.match(/AppliedCount\s*:\s*(\d+)/i);
+  const appliedCount =
+    typeof structured?.appliedCount === "number"
+      ? structured.appliedCount
+      : appliedMatch
+      ? Number(appliedMatch[1])
+      : null;
+
+  const needHuman =
+    /ORCHESTRATOR_STATUS\s*:\s*NEED_HUMAN/i.test(rawText) ||
+    String(structured?.parsedStatus ?? "").toUpperCase() === "NEED_HUMAN";
+
+  let haltReason: string | undefined;
+  if (isError) haltReason = "APPLY_TOOL_ERROR";
+  else if (verifyStatus === "FAIL") haltReason = "VERIFY_FAILED";
+  else if (needHuman) haltReason = "NEED_HUMAN";
+
+  return {
+    rawText,
+    isError,
+    verifyStatus,
+    appliedCount,
+    needHuman,
+    shouldHalt: Boolean(haltReason),
+    haltReason,
+  };
 }
 
 function resolveBridgePath(workspace: string): string | null {
@@ -317,6 +384,11 @@ async function main() {
         "Prefer surgical ===PATCH:=== blocks for existing files and ===FILE:=== for new files.",
       ].filter(Boolean).join("\n");
 
+      const contextFiles = filterExistingContextFiles(cfg.workspace, [
+        ".orchestrator/NEXT_TASK.md",
+        ".orchestrator/HANDOUT.md",
+      ]);
+
       const applyArgs = pickArgs(schemaMap.get("consult_brain_apply"), {
         instruction: applyInstruction,
         note: applyInstruction,
@@ -324,6 +396,7 @@ async function main() {
         model: cfg.codeModel,
         workspaceRoot: cfg.workspace,
         workspace: cfg.workspace,
+        contextFiles,
         verifyCmd: cfg.verifyCmd,
         maxRepairAttempts: cfg.maxRepair,
       });
@@ -338,7 +411,23 @@ async function main() {
         }
       );
 
-      log(`Turn ${turn} [apply] complete: ${extractTextContent(applyRes).split(/\r?\n/)[0] ?? "done"}`);
+      const applyParsed = parseApplyResult(applyRes);
+      log(
+        `Turn ${turn} [apply] summary: applied=${applyParsed.appliedCount ?? "unknown"} verify=${applyParsed.verifyStatus} isError=${applyParsed.isError} needHuman=${applyParsed.needHuman}`
+      );
+      if (applyParsed.shouldHalt) {
+        const firstLine = applyParsed.rawText.split(/\r?\n/)[0] ?? applyParsed.haltReason ?? "apply failed";
+        log(`Halting loop after Turn ${turn} [apply] (${applyParsed.haltReason}): ${firstLine}`);
+        persistState({
+          status: applyParsed.needHuman ? "need_human" : "error",
+          phase: "apply-halted",
+          lastOrchestratorStatus: applyParsed.needHuman ? "NEED_HUMAN" : undefined,
+          stopReason: applyParsed.haltReason,
+          lastError: applyParsed.needHuman ? undefined : redactSecrets(firstLine),
+        });
+        await client.close();
+        process.exit(1);
+      }
     }
 
     log(`Reached maxTurns (${cfg.maxTurns}); stopping.`);
@@ -354,4 +443,6 @@ async function main() {
   }
 }
 
-void main();
+if (import.meta.main) {
+  void main();
+}

@@ -1,28 +1,37 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { exeName, getGeminiConfigDir, nodeBin, openUrl, resolveProviderBinary } from "./lib/platform.ts";
 
+export const PINNED_OMNIROUTE_VERSION = "3.8.54";
+export const PINNED_GEMINI_WEB2API_TAG = process.env.GEMINI_WEB2API_VERSION?.trim() || "v4.33.1";
+export const PINNED_AISTUDIO2API_TAG = process.env.AISTUDIO2API_VERSION?.trim() || "v0.3.16";
+
 interface CliOptions {
   dryRun: boolean;
   noStart: boolean;
+  latest: boolean;
 }
 
 function parseArgs(argv: string[]): CliOptions {
   let dryRun = false;
   let noStart = false;
+  let latest = false;
 
   for (const arg of argv) {
     if (arg === "--dry-run" || arg === "-DryRun") {
       dryRun = true;
     } else if (arg === "--no-start" || arg === "-NoStart") {
       noStart = true;
+    } else if (arg === "--latest") {
+      latest = true;
     } else if (arg === "--help" || arg === "-h") {
-      console.log("Usage: bun run scripts/setup.ts [--dry-run] [--no-start]");
+      console.log("Usage: bun run scripts/setup.ts [--dry-run] [--no-start] [--latest]");
       process.exit(0);
     }
   }
 
-  return { dryRun, noStart };
+  return { dryRun, noStart, latest };
 }
 
 function logStep(step: string, message: string): void {
@@ -119,16 +128,27 @@ function installOmniRoute(repoRoot: string, tmpRuntimeDir: string, dryRun: boole
 interface GitHubReleaseAsset {
   name: string;
   browser_download_url: string;
+  digest?: string;
 }
 
-function resolveProviderBinary(repoRoot: string, dirName: string, baseName: string): string | null {
-  const exeName = process.platform === "win32" ? `${baseName}.exe` : baseName;
-  const candidate = path.join(repoRoot, "tools", dirName, exeName);
-  return fs.existsSync(candidate) ? candidate : null;
+export function sha256File(filePath: string): string {
+  const hash = crypto.createHash("sha256");
+  hash.update(fs.readFileSync(filePath));
+  return hash.digest("hex").toLowerCase();
 }
 
-async function fetchLatestReleaseAssets(repo: string): Promise<GitHubReleaseAsset[]> {
-  const url = `https://api.github.com/repos/${repo}/releases/latest`;
+export function verifySha256(filePath: string, expectedHex: string): boolean {
+  const normalized = expectedHex.trim().replace(/^sha256:/i, "").toLowerCase();
+  if (!/^[a-f0-9]{64}$/.test(normalized)) {
+    return false;
+  }
+  return sha256File(filePath) === normalized;
+}
+
+async function fetchReleaseAssets(repo: string, tag: string | null): Promise<GitHubReleaseAsset[]> {
+  const url = tag
+    ? `https://api.github.com/repos/${repo}/releases/tags/${encodeURIComponent(tag)}`
+    : `https://api.github.com/repos/${repo}/releases/latest`;
   const res = await fetch(url, {
     headers: {
       "User-Agent": "omniroute-brain-setup",
@@ -142,33 +162,102 @@ async function fetchLatestReleaseAssets(repo: string): Promise<GitHubReleaseAsse
   return Array.isArray(data.assets) ? data.assets : [];
 }
 
-async function downloadToFile(url: string, destPath: string): Promise<void> {
-  const res = await fetch(url, {
+async function resolveAssetExpectedSha256(
+  asset: GitHubReleaseAsset,
+  allAssets: GitHubReleaseAsset[]
+): Promise<string | null> {
+  if (typeof asset.digest === "string" && /^sha256:[a-f0-9]{64}$/i.test(asset.digest.trim())) {
+    return asset.digest.trim().replace(/^sha256:/i, "").toLowerCase();
+  }
+  const checksumAsset = allAssets.find((a) => {
+    const lower = a.name.toLowerCase();
+    return (
+      lower === `${asset.name.toLowerCase()}.sha256` ||
+      lower === "checksums.txt" ||
+      lower === "sha256sums" ||
+      lower === "sha256sums.txt"
+    );
+  });
+  if (!checksumAsset) return null;
+
+  const res = await fetch(checksumAsset.browser_download_url, {
     headers: { "User-Agent": "omniroute-brain-setup" },
   });
   if (!res.ok) {
-    throw new Error(`Failed to download ${url} (${res.status} ${res.statusText})`);
+    throw new Error(`Failed to fetch checksum asset ${checksumAsset.name} (${res.status})`);
   }
-  const buf = await res.arrayBuffer();
-  fs.writeFileSync(destPath, Buffer.from(buf));
+  const text = await res.text();
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const match = trimmed.match(/^([a-fA-F0-9]{64})(?:\s+\*?(.+))?$/);
+    if (!match) continue;
+    const [, hex, fileRef] = match;
+    if (!fileRef || path.basename(fileRef.trim()) === asset.name) {
+      return hex.toLowerCase();
+    }
+  }
+  return null;
 }
 
-async function ensureProviderBinaries(repoRoot: string, dryRun: boolean): Promise<void> {
+async function downloadToFile(
+  url: string,
+  destPath: string,
+  tmpDir: string,
+  expectedSha256?: string | null
+): Promise<void> {
+  ensureDir(tmpDir, false);
+  const partPath = path.join(
+    tmpDir,
+    `${path.basename(destPath)}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}.part`
+  );
+  try {
+    const res = await fetch(url, {
+      headers: { "User-Agent": "omniroute-brain-setup" },
+    });
+    if (!res.ok) {
+      throw new Error(`Failed to download ${url} (${res.status} ${res.statusText})`);
+    }
+    const buf = await res.arrayBuffer();
+    if (buf.byteLength === 0) {
+      throw new Error(`Downloaded empty file from ${url}`);
+    }
+    fs.writeFileSync(partPath, Buffer.from(buf));
+
+    if (expectedSha256) {
+      if (!verifySha256(partPath, expectedSha256)) {
+        throw new Error(`SHA-256 verification failed for ${path.basename(destPath)} (expected ${expectedSha256})`);
+      }
+      logStep("providers", `Verified SHA-256 for ${path.basename(destPath)}`);
+    }
+
+    ensureDir(path.dirname(destPath), false);
+    fs.renameSync(partPath, destPath);
+  } finally {
+    if (fs.existsSync(partPath)) {
+      fs.rmSync(partPath, { force: true });
+    }
+  }
+}
+
+async function ensureProviderBinaries(repoRoot: string, tmpDir: string, options: CliOptions): Promise<void> {
   const osPart = process.platform === "win32" ? "windows" : process.platform === "darwin" ? "darwin" : "linux";
   const archPart = process.arch === "x64" ? "amd64" : process.arch === "arm64" ? "arm64" : process.arch;
+  const geminiTag = options.latest ? null : PINNED_GEMINI_WEB2API_TAG;
+  const aiStudioTag = options.latest ? null : PINNED_AISTUDIO2API_TAG;
 
-  const geminiExe = process.platform === "win32" ? "gemini-web2api-go.exe" : "gemini-web2api-go";
-  const existingGemini = resolveProviderBinary(repoRoot, "gemini-web2api", "gemini-web2api-go");
-  if (existingGemini) {
-    logStep("providers", `gemini-web2api-go found at ${existingGemini}`);
-  } else if (dryRun) {
+  const geminiExe = exeName("gemini-web2api-go");
+  const geminiCandidate = resolveProviderBinary(repoRoot, "gemini-web2api", "gemini-web2api-go");
+  if (fs.existsSync(geminiCandidate)) {
+    logStep("providers", `gemini-web2api-go found at ${geminiCandidate}`);
+  } else if (options.dryRun) {
     logStep(
       "dry-run",
-      `Would fetch latest zexadev/gemini-web2api-go (${osPart}/${archPart}) to ${path.join(repoRoot, "tools", "gemini-web2api", geminiExe)}`
+      `Would fetch zexadev/gemini-web2api-go (${geminiTag ?? "latest"}, ${osPart}/${archPart}) to ${geminiCandidate}`
     );
   } else {
-    logStep("providers", `Downloading zexadev/gemini-web2api-go (${osPart}/${archPart})...`);
-    const assets = await fetchLatestReleaseAssets("zexadev/gemini-web2api-go");
+    logStep("providers", `Downloading zexadev/gemini-web2api-go (${geminiTag ?? "latest"}, ${osPart}/${archPart})...`);
+    const assets = await fetchReleaseAssets("zexadev/gemini-web2api-go", geminiTag);
     const asset =
       assets.find((a) => {
         const lower = a.name.toLowerCase();
@@ -188,24 +277,25 @@ async function ensureProviderBinaries(repoRoot: string, dryRun: boolean): Promis
     const targetDir = path.join(repoRoot, "tools", "gemini-web2api");
     ensureDir(targetDir, false);
     const destPath = path.join(targetDir, geminiExe);
-    await downloadToFile(asset.browser_download_url, destPath);
+    const expectedSha = await resolveAssetExpectedSha256(asset, assets);
+    await downloadToFile(asset.browser_download_url, destPath, tmpDir, expectedSha);
     if (process.platform !== "win32") {
       fs.chmodSync(destPath, 0o755);
     }
     logStep("providers", `Installed ${asset.name} -> ${destPath}`);
   }
 
-  const existingAiStudio = resolveProviderBinary(repoRoot, "aistudio2api", "aistudio2api");
-  if (existingAiStudio) {
-    logStep("providers", `aistudio2api found at ${existingAiStudio}`);
-  } else if (dryRun) {
+  const aiStudioCandidate = resolveProviderBinary(repoRoot, "aistudio2api", "aistudio2api");
+  if (fs.existsSync(aiStudioCandidate)) {
+    logStep("providers", `aistudio2api found at ${aiStudioCandidate}`);
+  } else if (options.dryRun) {
     logStep(
       "dry-run",
-      `Would fetch latest Mag1cFall/AIStudio2API (${osPart}/${archPart}) into ${path.join(repoRoot, "tools", "aistudio2api")}`
+      `Would fetch Mag1cFall/AIStudio2API (${aiStudioTag ?? "latest"}, ${osPart}/${archPart}) into ${path.join(repoRoot, "tools", "aistudio2api")}`
     );
   } else {
-    logStep("providers", `Downloading Mag1cFall/AIStudio2API (${osPart}/${archPart})...`);
-    const assets = await fetchLatestReleaseAssets("Mag1cFall/AIStudio2API");
+    logStep("providers", `Downloading Mag1cFall/AIStudio2API (${aiStudioTag ?? "latest"}, ${osPart}/${archPart})...`);
+    const assets = await fetchReleaseAssets("Mag1cFall/AIStudio2API", aiStudioTag);
     const asset =
       assets.find((a) => {
         const lower = a.name.toLowerCase();
@@ -217,12 +307,12 @@ async function ensureProviderBinaries(repoRoot: string, dryRun: boolean): Promis
     if (!asset) {
       throw new Error(`No matching release asset in Mag1cFall/AIStudio2API for ${osPart}/${archPart}`);
     }
-    const tmpDir = path.join(repoRoot, ".tmp-runtime");
     const targetDir = path.join(repoRoot, "tools", "aistudio2api");
     ensureDir(tmpDir, false);
     ensureDir(targetDir, false);
     const archivePath = path.join(tmpDir, asset.name);
-    await downloadToFile(asset.browser_download_url, archivePath);
+    const expectedSha = await resolveAssetExpectedSha256(asset, assets);
+    await downloadToFile(asset.browser_download_url, archivePath, tmpDir, expectedSha);
     try {
       const extractCmd =
         process.platform !== "win32" && asset.name.toLowerCase().endsWith(".zip")
@@ -404,7 +494,7 @@ async function main(): Promise<void> {
 
   ensureDir(tmpRuntimeDir, options.dryRun);
   installOmniRoute(repoRoot, tmpRuntimeDir, options.dryRun);
-  await ensureProviderBinaries(repoRoot, options.dryRun);
+  await ensureProviderBinaries(repoRoot, tmpRuntimeDir, options);
   ensureOrchestratorWorkspace(repoRoot, options.dryRun);
   upsertMcpConfig(repoRoot, geminiConfigDir, tmpRuntimeDir, options.dryRun);
   syncSkillFile(repoRoot, geminiConfigDir, options.dryRun);
@@ -423,8 +513,10 @@ async function main(): Promise<void> {
   logStep("done", "Setup complete.");
 }
 
-main().catch((error) => {
-  const msg = error instanceof Error ? error.message : String(error);
-  console.error(`[setup][error] ${msg}`);
-  process.exit(1);
-});
+if (import.meta.main) {
+  main().catch((error) => {
+    const msg = error instanceof Error ? error.message : String(error);
+    console.error(`[setup][error] ${msg}`);
+    process.exit(1);
+  });
+}
