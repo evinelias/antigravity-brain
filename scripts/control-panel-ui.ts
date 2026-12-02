@@ -588,8 +588,16 @@ export function renderControlPanelHtml(): string {
             <small>Controls how consult_brain_apply interacts with Brain Code.</small>
           </div>
           <div class="field">
-            <label for="setMaxToolSteps">Max Tool Steps (1-25)</label>
-            <input id="setMaxToolSteps" type="number" min="1" max="25" step="1" />
+            <label for="setMaxToolSteps">Max Tool Steps (1-50)</label>
+            <input id="setMaxToolSteps" type="number" min="1" max="50" step="1" />
+          </div>
+          <div class="field">
+            <label for="setToolCallingReasoningEffort">Tool-Calling Reasoning Effort</label>
+            <select id="setToolCallingReasoningEffort">
+              <option value="low">Low (fastest)</option>
+              <option value="medium">Medium (recommended)</option>
+              <option value="high">High (slowest)</option>
+            </select>
           </div>
           <div class="field">
             <label for="setAllowedWorkspaces">Allowed Workspaces (one path per line)</label>
@@ -605,8 +613,8 @@ export function renderControlPanelHtml(): string {
             <input id="setRequestTimeout" type="number" min="30" max="1800" step="10" />
           </div>
           <div class="field">
-            <label for="setFirstEventTimeout">AI Studio FIRST_EVENT_TIMEOUT (sec, 5-120)</label>
-            <input id="setFirstEventTimeout" type="number" min="5" max="120" step="1" />
+            <label for="setFirstEventTimeout">AI Studio FIRST_EVENT_TIMEOUT (sec, 5-180)</label>
+            <input id="setFirstEventTimeout" type="number" min="5" max="180" step="1" />
           </div>
           <div class="field">
             <label for="setHeartbeatMs">MCP Progress Heartbeat (ms, 1000-30000)</label>
@@ -759,11 +767,12 @@ export function renderControlPanelHtml(): string {
     if (el('setMaxTurns')) el('setMaxTurns').value = turnsUnlim ? '10' : String(ex.runnerMaxTurns !== undefined ? ex.runnerMaxTurns : 10);
 
     if (el('setRequestTimeout')) el('setRequestTimeout').value = String(ex.requestTimeoutSec !== undefined ? ex.requestTimeoutSec : 300);
-    if (el('setFirstEventTimeout')) el('setFirstEventTimeout').value = String(ex.aistudioFirstEventTimeoutSec !== undefined ? ex.aistudioFirstEventTimeoutSec : 15);
+    if (el('setFirstEventTimeout')) el('setFirstEventTimeout').value = String(ex.aistudioFirstEventTimeoutSec !== undefined ? ex.aistudioFirstEventTimeoutSec : 60);
     if (el('setHeartbeatMs')) el('setHeartbeatMs').value = String(ex.mcpProgressHeartbeatMs !== undefined ? ex.mcpProgressHeartbeatMs : 5000);
     if (el('setAutoPush')) el('setAutoPush').checked = wf.autoPushOnPhaseComplete !== false;
     if (el('setToolCallingMode')) el('setToolCallingMode').value = wf.toolCallingMode || 'legacy';
-    if (el('setMaxToolSteps')) el('setMaxToolSteps').value = String(wf.maxToolSteps !== undefined ? wf.maxToolSteps : 8);
+    if (el('setMaxToolSteps')) el('setMaxToolSteps').value = String(wf.maxToolSteps !== undefined ? wf.maxToolSteps : 16);
+    if (el('setToolCallingReasoningEffort')) el('setToolCallingReasoningEffort').value = wf.toolCallingReasoningEffort || 'medium';
     var sec = s.security || {};
     if (el('setAllowedWorkspaces')) {
       el('setAllowedWorkspaces').value = Array.isArray(sec.allowedWorkspaces) ? sec.allowedWorkspaces.join('\\n') : '';
@@ -813,7 +822,8 @@ export function renderControlPanelHtml(): string {
         workflow: {
           autoPushOnPhaseComplete: Boolean(el('setAutoPush').checked),
           toolCallingMode: el('setToolCallingMode') ? el('setToolCallingMode').value : 'legacy',
-          maxToolSteps: el('setMaxToolSteps') ? Number(el('setMaxToolSteps').value) : 8,
+          maxToolSteps: el('setMaxToolSteps') ? Number(el('setMaxToolSteps').value) : 16,
+          toolCallingReasoningEffort: el('setToolCallingReasoningEffort') ? el('setToolCallingReasoningEffort').value : 'medium',
         },
         security: {
           allowedWorkspaces: (el('setAllowedWorkspaces') ? el('setAllowedWorkspaces').value : '')

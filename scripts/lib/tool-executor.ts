@@ -1,15 +1,30 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import path from "node:path";
 import {
   BRAIN_OPENAI_TOOLS,
   normalizeModelToolResponse,
   type NormalizedToolCall,
 } from "./tool-protocol.ts";
-import type { ToolCallingMode } from "./settings.ts";
+import { DEFAULT_VERIFICATION_PROFILES, type ToolCallingMode } from "./settings.ts";
 
 export const MAX_READ_BYTES = 64 * 1024;
 export const MAX_READ_LINES = 400;
 export const MAX_VERIFY_OUTPUT_CHARS = 4000;
+const SKIP_EXPLORE_DIRS = new Set([".git", "node_modules", ".tmp-runtime", ".orchestrator"]);
+
+function isExcludedExploreEntry(name: string): boolean {
+  if (SKIP_EXPLORE_DIRS.has(name)) return true;
+  if (name === ".env" || name.startsWith(".env.")) return true;
+  if (name.startsWith(".") && name.endsWith("-data")) return true;
+  return false;
+}
+
+function isWithinCanonicalDir(root: string, target: string): boolean {
+  if (target === root) return true;
+  const rel = path.relative(root, target);
+  return Boolean(rel) && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
 
 export interface ToolExecutorDeps {
   resolveSafeWorkspaceReadPath: (workspaceRoot: string, relPath: string) => string;
@@ -43,6 +58,8 @@ export interface ToolExecutionContext {
   dryRun?: boolean;
   stamp: string;
   turn?: number | null;
+  verificationProfiles?: Record<string, string[]>;
+  defaultVerifyCmd?: string;
   deps: ToolExecutorDeps;
   appliedMap: Map<string, { path: string; action: string; lines: number; bytes: number; backupPath?: string }>;
   rejectedPaths: Array<{ path: string; reason: string }>;
@@ -122,16 +139,34 @@ export function executeToolCall(call: NormalizedToolCall, ctx: ToolExecutionCont
   }
 
   if (call.name === "run_verify") {
-    const cmd = String(call.arguments.command);
-    let argv: string[];
-    try {
-      argv = ctx.deps.parseVerifyCommandArgv(cmd);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      ctx.lastVerifyStatus = "FAIL";
-      ctx.lastVerifyOutput = msg;
-      return { ok: false, output: `Verification command rejected: ${msg}`, errorSignature: `verify_rej:${msg}` };
+    const profile = String(call.arguments.profile).trim();
+    const profiles = ctx.verificationProfiles ?? DEFAULT_VERIFICATION_PROFILES;
+    let argv: string[] | undefined;
+
+    if (profile === "default" && ctx.defaultVerifyCmd && ctx.defaultVerifyCmd.trim().length > 0) {
+      try {
+        argv = ctx.deps.parseVerifyCommandArgv(ctx.defaultVerifyCmd);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        ctx.lastVerifyStatus = "FAIL";
+        ctx.lastVerifyOutput = msg;
+        return { ok: false, output: `Verification default command rejected: ${msg}`, errorSignature: `verify_rej:${msg}` };
+      }
+    } else if (Object.prototype.hasOwnProperty.call(profiles, profile)) {
+      argv = profiles[profile];
     }
+
+    if (!argv || argv.length === 0) {
+      const allowed = [
+        ...Object.keys(profiles),
+        ...(ctx.defaultVerifyCmd && ctx.defaultVerifyCmd.trim().length > 0 ? ["default"] : []),
+      ];
+      ctx.lastVerifyStatus = "FAIL";
+      const msg = `Unknown verification profile '${profile}'. Allowed profiles: ${allowed.join(", ")}`;
+      ctx.lastVerifyOutput = msg;
+      return { ok: false, output: msg, errorSignature: `verify_unknown_profile:${profile}` };
+    }
+
     const exe = Bun.which(argv[0]) ?? argv[0];
     const res = spawnSync(exe, argv.slice(1), {
       cwd: ctx.workspaceRoot,
@@ -143,14 +178,134 @@ export function executeToolCall(call: NormalizedToolCall, ctx: ToolExecutionCont
     ctx.lastVerifyOutput = combined;
     if (res.status === 0) {
       ctx.lastVerifyStatus = "PASS";
-      return { ok: true, output: `Verify PASS (exit 0):\n${combined}` };
+      return { ok: true, output: `Verify [${profile}] PASS (exit 0):\n${combined}` };
     }
     ctx.lastVerifyStatus = "FAIL";
     return {
       ok: false,
-      output: `Verify FAIL (exit ${res.status ?? 1}):\n${combined}`,
-      errorSignature: `verify_fail:${cmd}:${res.status ?? 1}`,
+      output: `Verify [${profile}] FAIL (exit ${res.status ?? 1}):\n${combined}`,
+      errorSignature: `verify_fail:${profile}:${res.status ?? 1}`,
     };
+  }
+
+  if (call.name === "list_directory") {
+    const relPath = typeof call.arguments.path === "string" && call.arguments.path.trim() ? call.arguments.path.trim() : ".";
+    const maxDepth = typeof call.arguments.maxDepth === "number" ? Math.min(4, Math.max(1, call.arguments.maxDepth)) : 2;
+    const maxEntries = typeof call.arguments.maxEntries === "number" ? Math.min(200, Math.max(1, call.arguments.maxEntries)) : 100;
+    try {
+      const canonicalRoot = realpathSync(path.resolve(ctx.workspaceRoot));
+      const startDir = relPath === "." ? canonicalRoot : ctx.deps.resolveSafeWorkspaceReadPath(canonicalRoot, relPath);
+      if (!existsSync(startDir) || !lstatSync(startDir).isDirectory()) {
+        return { ok: false, output: `Error: Directory not found: ${relPath}`, errorSignature: `list_not_found:${relPath}` };
+      }
+
+      const entries: string[] = [];
+      let truncated = false;
+      const walk = (dir: string, depth: number) => {
+        if (depth > maxDepth || entries.length >= maxEntries) return;
+        const items = readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+        for (const item of items) {
+          if (entries.length >= maxEntries) {
+            truncated = true;
+            return;
+          }
+          if (isExcludedExploreEntry(item.name)) continue;
+          const full = path.join(dir, item.name);
+          let real: string;
+          try {
+            real = realpathSync(full);
+          } catch {
+            continue;
+          }
+          if (!isWithinCanonicalDir(canonicalRoot, real)) continue;
+          const rel = path.relative(canonicalRoot, real).replace(/\\/g, "/");
+          const relParts = rel.split("/");
+          if (relParts.some((seg) => isExcludedExploreEntry(seg))) continue;
+
+          if (item.isDirectory() || lstatSync(real).isDirectory()) {
+            entries.push(`${rel}/`);
+            if (depth < maxDepth) walk(real, depth + 1);
+          } else {
+            entries.push(rel);
+          }
+        }
+      };
+      walk(startDir, 1);
+      const footer = truncated ? `\n[TRUNCATED: capped at ${maxEntries} entries]` : "";
+      return { ok: true, output: (entries.length > 0 ? entries.join("\n") : "(empty)") + footer };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return { ok: false, output: `Error listing '${relPath}': ${msg}`, errorSignature: `list_err:${relPath}:${msg}` };
+    }
+  }
+
+  if (call.name === "search_code") {
+    const query = String(call.arguments.query);
+    const relPath = typeof call.arguments.path === "string" && call.arguments.path.trim() ? call.arguments.path.trim() : ".";
+    const maxResults = typeof call.arguments.maxResults === "number" ? Math.min(50, Math.max(1, call.arguments.maxResults)) : 25;
+    try {
+      const canonicalRoot = realpathSync(path.resolve(ctx.workspaceRoot));
+      const startTarget = relPath === "." ? canonicalRoot : ctx.deps.resolveSafeWorkspaceReadPath(canonicalRoot, relPath);
+      if (!existsSync(startTarget)) {
+        return { ok: false, output: `Error: Search path not found: ${relPath}`, errorSignature: `search_not_found:${relPath}` };
+      }
+
+      const hits: string[] = [];
+      const scanFile = (filePath: string) => {
+        if (hits.length >= maxResults) return;
+        let st;
+        try {
+          st = lstatSync(filePath);
+        } catch {
+          return;
+        }
+        if (st.size > 512 * 1024) return;
+        const buf = readFileSync(filePath);
+        if (buf.includes(0)) return; // Skip binary files
+        const rel = path.relative(canonicalRoot, filePath).replace(/\\/g, "/");
+        const lines = buf.toString("utf8").split(/\r?\n/);
+        for (let i = 0; i < lines.length; i++) {
+          if (lines[i].includes(query)) {
+            hits.push(`${rel}:${i + 1}: ${lines[i].trim().slice(0, 200)}`);
+            if (hits.length >= maxResults) return;
+          }
+        }
+      };
+
+      const walk = (dir: string, depth: number) => {
+        if (depth > 8 || hits.length >= maxResults) return;
+        const items = readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+        for (const item of items) {
+          if (hits.length >= maxResults) return;
+          if (isExcludedExploreEntry(item.name)) continue;
+          const full = path.join(dir, item.name);
+          let real: string;
+          try {
+            real = realpathSync(full);
+          } catch {
+            continue;
+          }
+          if (!isWithinCanonicalDir(canonicalRoot, real)) continue;
+          const rel = path.relative(canonicalRoot, real).replace(/\\/g, "/");
+          if (rel.split("/").some((seg) => isExcludedExploreEntry(seg))) continue;
+          if (lstatSync(real).isDirectory()) {
+            walk(real, depth + 1);
+          } else {
+            scanFile(real);
+          }
+        }
+      };
+
+      if (lstatSync(startTarget).isDirectory()) {
+        walk(startTarget, 1);
+      } else {
+        scanFile(startTarget);
+      }
+      return { ok: true, output: hits.length > 0 ? hits.join("\n") : "No matches found." };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return { ok: false, output: `Error searching '${relPath}': ${msg}`, errorSignature: `search_err:${relPath}:${msg}` };
+    }
   }
 
   return { ok: false, output: `Unsupported tool: ${String((call as { name?: unknown }).name)}`, errorSignature: "unknown_tool" };
@@ -176,6 +331,7 @@ export interface ToolLoopResult {
   routedModel: string;
   elapsedMs: number;
   toolSteps: number;
+  toolCallsUsed: number;
   applied: Array<{ path: string; action: string; lines: number; bytes: number; backupPath?: string }>;
   rejectedPaths: Array<{ path: string; reason: string }>;
   verifyStatus: "PASS" | "FAIL" | "SKIPPED";
@@ -186,6 +342,10 @@ export interface ToolLoopResult {
 export async function runToolCallingLoop(options: {
   mode: Exclude<ToolCallingMode, "legacy">;
   maxToolSteps: number;
+  maxToolCalls?: number;
+  maxToolCallsPerRound?: number;
+  verificationProfiles?: Record<string, string[]>;
+  defaultVerifyCmd?: string;
   systemPrompt: string;
   userPrompt: string;
   workspaceRoot: string;
@@ -205,6 +365,8 @@ export async function runToolCallingLoop(options: {
     dryRun: options.dryRun,
     stamp: options.stamp,
     turn: options.turn ?? null,
+    verificationProfiles: options.verificationProfiles,
+    defaultVerifyCmd: options.defaultVerifyCmd,
     deps: options.deps,
     appliedMap: new Map(),
     rejectedPaths: [],
@@ -217,9 +379,13 @@ export async function runToolCallingLoop(options: {
     { role: "user", content: options.userPrompt },
   ];
 
+  const maxToolCalls = options.maxToolCalls ?? 24;
+  const maxToolCallsPerRound = options.maxToolCallsPerRound ?? 8;
+
   let routedModel = options.defaultModel;
   let totalElapsedMs = 0;
   let toolSteps = 0;
+  let toolCallsUsed = 0;
   let finalText = "";
   let lastErrorSig = "";
   let repeatedErrorCount = 0;
@@ -260,6 +426,21 @@ export async function runToolCallingLoop(options: {
     }
 
     if (normalized.mode === "native" || (options.mode === "auto" && normalized.mode === "fallback")) {
+      if (normalized.toolCalls.length > maxToolCallsPerRound) {
+        parsedStatus = "NEED_HUMAN";
+        shouldStop = true;
+        stopReason = "TOOL_CALL_BUDGET_EXCEEDED";
+        finalText = `Single-round tool call count (${normalized.toolCalls.length}) exceeded maxToolCallsPerRound (${maxToolCallsPerRound}).`;
+        break;
+      }
+      if (toolCallsUsed + normalized.toolCalls.length > maxToolCalls) {
+        parsedStatus = "NEED_HUMAN";
+        shouldStop = true;
+        stopReason = "TOOL_CALL_BUDGET_EXCEEDED";
+        finalText = `Cumulative tool calls (${toolCallsUsed + normalized.toolCalls.length}) would exceed maxToolCalls (${maxToolCalls}).`;
+        break;
+      }
+
       toolSteps += 1;
       messages.push({
         role: "assistant",
@@ -276,6 +457,7 @@ export async function runToolCallingLoop(options: {
 
       let stepFailedSig: string | undefined;
       for (const tc of normalized.toolCalls) {
+        toolCallsUsed += 1;
         const res = executeToolCall(tc, ctx);
         if (!res.ok && res.errorSignature) {
           stepFailedSig = res.errorSignature;
@@ -353,6 +535,7 @@ export async function runToolCallingLoop(options: {
     routedModel,
     elapsedMs: totalElapsedMs,
     toolSteps,
+    toolCallsUsed,
     applied: Array.from(ctx.appliedMap.values()),
     rejectedPaths: ctx.rejectedPaths,
     verifyStatus: ctx.lastVerifyStatus,

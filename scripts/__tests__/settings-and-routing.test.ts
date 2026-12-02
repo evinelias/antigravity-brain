@@ -60,7 +60,7 @@ describe("settings persistence, validation, and reset", () => {
     expect(sanitized.execution.maxRepairAttempts).toBe(DEFAULT_BRAIN_SETTINGS.execution.maxRepairAttempts);
     expect(sanitized.execution.runnerMaxTurns).toBe(DEFAULT_BRAIN_SETTINGS.execution.runnerMaxTurns);
     expect(sanitized.execution.requestTimeoutSec).toBe(30);
-    expect(sanitized.execution.aistudioFirstEventTimeoutSec).toBe(120);
+    expect(sanitized.execution.aistudioFirstEventTimeoutSec).toBe(180);
     expect(sanitized.execution.mcpProgressHeartbeatMs).toBe(30000);
   });
 });

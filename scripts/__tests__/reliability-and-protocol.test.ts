@@ -164,7 +164,13 @@ describe("Phase 27 (C.11): allowedWorkspaces settings & Control Panel UI", () =>
 
 describe("Phase 27: Brain 2.0 OpenAI tool-calling protocol PoC", () => {
   test("normalizes native tool_calls, streamed delta.tool_calls, and fallback ===TOOL_CALL:=== envelope", () => {
-    expect(BRAIN_OPENAI_TOOLS.map((t) => t.function.name)).toEqual(["read_file", "apply_patch", "run_verify"]);
+    expect(BRAIN_OPENAI_TOOLS.map((t) => t.function.name)).toEqual([
+      "read_file",
+      "apply_patch",
+      "run_verify",
+      "list_directory",
+      "search_code",
+    ]);
 
     const native = normalizeModelToolResponse({
       message: {
@@ -177,12 +183,12 @@ describe("Phase 27: Brain 2.0 OpenAI tool-calling protocol PoC", () => {
 
     const streamed = normalizeModelToolResponse({
       streamChunks: [
-        { delta: { tool_calls: [{ index: 0, id: "call_s1", function: { name: "run_", arguments: '{"comm' } }] } },
-        { delta: { tool_calls: [{ index: 0, function: { name: "verify", arguments: 'and":"bun run test"}' } }] } },
+        { delta: { tool_calls: [{ index: 0, id: "call_s1", function: { name: "run_", arguments: '{"prof' } }] } },
+        { delta: { tool_calls: [{ index: 0, function: { name: "verify", arguments: 'ile":"tests"}' } }] } },
       ],
     });
     expect(streamed.mode).toBe("native");
-    expect(streamed.toolCalls).toEqual([{ id: "call_s1", name: "run_verify", arguments: { command: "bun run test" } }]);
+    expect(streamed.toolCalls).toEqual([{ id: "call_s1", name: "run_verify", arguments: { profile: "tests" } }]);
 
     const fallback = normalizeModelToolResponse({
       message: {

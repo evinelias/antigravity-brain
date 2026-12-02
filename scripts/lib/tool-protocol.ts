@@ -13,13 +13,27 @@ export const ApplyPatchArgsSchema = z.object({
 });
 
 export const RunVerifyArgsSchema = z.object({
-  command: z.string().min(1),
+  profile: z.string().min(1),
+}).strict();
+
+export const ListDirectoryArgsSchema = z.object({
+  path: z.string().optional(),
+  maxDepth: z.number().int().min(1).max(4).optional(),
+  maxEntries: z.number().int().min(1).max(200).optional(),
+});
+
+export const SearchCodeArgsSchema = z.object({
+  query: z.string().min(1),
+  path: z.string().optional(),
+  maxResults: z.number().int().min(1).max(50).optional(),
 });
 
 export const TOOL_ARG_SCHEMAS = {
   read_file: ReadFileArgsSchema,
   apply_patch: ApplyPatchArgsSchema,
   run_verify: RunVerifyArgsSchema,
+  list_directory: ListDirectoryArgsSchema,
+  search_code: SearchCodeArgsSchema,
 } as const;
 
 export type BrainToolName = keyof typeof TOOL_ARG_SCHEMAS;
@@ -70,13 +84,48 @@ export const BRAIN_OPENAI_TOOLS: OpenAIToolDefinition[] = [
     type: "function",
     function: {
       name: "run_verify",
-      description: "Run a shell-free verification command in the workspace.",
+      description:
+        "Run an approved verification profile (e.g., 'tests', 'typecheck', 'build', or 'default' when verifyCmd was provided). Arbitrary shell commands are rejected.",
       parameters: {
         type: "object",
         properties: {
-          command: { type: "string", description: "Verification command (e.g., bun run test)." },
+          profile: {
+            type: "string",
+            description: "Approved verification profile name (e.g., 'tests', 'typecheck', 'build', or 'default').",
+          },
         },
-        required: ["command"],
+        required: ["profile"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "list_directory",
+      description: "List files and subdirectories inside the approved workspace (excludes .git, node_modules, .orchestrator, .env*).",
+      parameters: {
+        type: "object",
+        properties: {
+          path: { type: "string", description: "Optional workspace-relative directory path (defaults to '.')." },
+          maxDepth: { type: "integer", minimum: 1, maximum: 4 },
+          maxEntries: { type: "integer", minimum: 1, maximum: 200 },
+        },
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "search_code",
+      description: "Search source files inside the approved workspace for a text query (returns path:lineNumber: line).",
+      parameters: {
+        type: "object",
+        properties: {
+          query: { type: "string", description: "Non-empty text substring to search for." },
+          path: { type: "string", description: "Optional workspace-relative subdirectory to search." },
+          maxResults: { type: "integer", minimum: 1, maximum: 50 },
+        },
+        required: ["query"],
       },
     },
   },

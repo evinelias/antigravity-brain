@@ -5,6 +5,7 @@ export type ProviderMode = "dual" | "web-only" | "aistudio-only";
 export type ProviderTargetId = "gemini-web" | "aistudio";
 export type LimitValue = number | "unlimited";
 export type ToolCallingMode = "legacy" | "auto" | "native";
+export type ToolCallingReasoningEffort = "low" | "medium" | "high";
 
 export interface BrainSettings {
   providerMode: ProviderMode;
@@ -25,14 +26,35 @@ export interface BrainSettings {
     autoPushOnPhaseComplete: boolean;
     toolCallingMode: ToolCallingMode;
     maxToolSteps: number;
+    maxToolCalls: number;
+    maxToolCallsPerRound: number;
+    toolCallingReasoningEffort: ToolCallingReasoningEffort;
   };
   security: {
     allowedWorkspaces: string[];
+    verificationProfiles: Record<string, string[]>;
   };
 }
 
 export type DeepPartial<T> = {
   [K in keyof T]?: T[K] extends Record<string, unknown> ? DeepPartial<T[K]> : T[K];
+};
+
+export const DEFAULT_VERIFICATION_PROFILES: Record<string, string[]> = {
+  tests: ["bun", "run", "test"],
+  typecheck: [
+    "bun",
+    "build",
+    "--no-bundle",
+    "--target=bun",
+    "scripts/brain-mcp.ts",
+    "scripts/brain-runner.ts",
+    "scripts/control-panel.ts",
+    "scripts/lib/tool-executor.ts",
+    "--outdir",
+    "./.tmp-runtime/typecheck-build",
+  ],
+  build: ["bun", "run", "test"],
 };
 
 export const DEFAULT_BRAIN_SETTINGS: BrainSettings = {
@@ -47,16 +69,24 @@ export const DEFAULT_BRAIN_SETTINGS: BrainSettings = {
     maxRepairAttempts: 2,
     runnerMaxTurns: 10,
     requestTimeoutSec: 300,
-    aistudioFirstEventTimeoutSec: 15,
+    aistudioFirstEventTimeoutSec: 60,
     mcpProgressHeartbeatMs: 5000,
   },
   workflow: {
     autoPushOnPhaseComplete: true,
     toolCallingMode: "legacy",
-    maxToolSteps: 8,
+    maxToolSteps: 16,
+    maxToolCalls: 24,
+    maxToolCallsPerRound: 8,
+    toolCallingReasoningEffort: "medium",
   },
   security: {
     allowedWorkspaces: [],
+    verificationProfiles: {
+      tests: [...DEFAULT_VERIFICATION_PROFILES.tests],
+      typecheck: [...DEFAULT_VERIFICATION_PROFILES.typecheck],
+      build: [...DEFAULT_VERIFICATION_PROFILES.build],
+    },
   },
 };
 
@@ -115,6 +145,51 @@ function normalizeModelName(val: unknown, fallback: string): string {
   return fallback;
 }
 
+const DISALLOWED_SHELL_META_RE = /[;&|<>`\r\n\0]|\$\(/;
+const VALID_PROFILE_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/;
+
+function cloneDefaultVerificationProfiles(): Record<string, string[]> {
+  const out: Record<string, string[]> = {};
+  for (const [k, v] of Object.entries(DEFAULT_VERIFICATION_PROFILES)) {
+    out[k] = [...v];
+  }
+  return out;
+}
+
+export function sanitizeVerificationProfiles(raw: unknown): Record<string, string[]> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return cloneDefaultVerificationProfiles();
+  }
+  const sanitized: Record<string, string[]> = {};
+  for (const [rawKey, rawVal] of Object.entries(raw as Record<string, unknown>)) {
+    const key = rawKey.trim();
+    if (!VALID_PROFILE_NAME_RE.test(key) || key.toLowerCase() === "default") {
+      continue;
+    }
+    if (!Array.isArray(rawVal) || rawVal.length === 0) {
+      continue;
+    }
+    const argv: string[] = [];
+    let valid = true;
+    for (const item of rawVal) {
+      if (typeof item !== "string") {
+        valid = false;
+        break;
+      }
+      const trimmed = item.trim();
+      if (!trimmed || DISALLOWED_SHELL_META_RE.test(trimmed)) {
+        valid = false;
+        break;
+      }
+      argv.push(trimmed);
+    }
+    if (valid && argv.length > 0) {
+      sanitized[key] = argv;
+    }
+  }
+  return Object.keys(sanitized).length > 0 ? sanitized : cloneDefaultVerificationProfiles();
+}
+
 export function normalizeBrainSettings(input: unknown): BrainSettings {
   const raw = (input && typeof input === "object" ? input : {}) as Record<string, unknown>;
   const rawRouting = (raw.routing && typeof raw.routing === "object" ? raw.routing : {}) as Record<string, unknown>;
@@ -131,6 +206,7 @@ export function normalizeBrainSettings(input: unknown): BrainSettings {
         )
       )
     : [...DEFAULT_BRAIN_SETTINGS.security.allowedWorkspaces];
+  const verificationProfiles = sanitizeVerificationProfiles(rawSecurity.verificationProfiles);
 
   return {
     providerMode: normalizeProviderMode(raw.providerMode),
@@ -160,7 +236,7 @@ export function normalizeBrainSettings(input: unknown): BrainSettings {
       aistudioFirstEventTimeoutSec: clampInt(
         rawExec.aistudioFirstEventTimeoutSec,
         5,
-        120,
+        180,
         DEFAULT_BRAIN_SETTINGS.execution.aistudioFirstEventTimeoutSec
       ),
       mcpProgressHeartbeatMs: clampInt(
@@ -184,12 +260,31 @@ export function normalizeBrainSettings(input: unknown): BrainSettings {
       maxToolSteps: clampInt(
         rawWorkflow.maxToolSteps,
         1,
-        25,
+        50,
         DEFAULT_BRAIN_SETTINGS.workflow.maxToolSteps
       ),
+      maxToolCalls: clampInt(
+        rawWorkflow.maxToolCalls,
+        1,
+        200,
+        DEFAULT_BRAIN_SETTINGS.workflow.maxToolCalls
+      ),
+      maxToolCallsPerRound: clampInt(
+        rawWorkflow.maxToolCallsPerRound,
+        1,
+        32,
+        DEFAULT_BRAIN_SETTINGS.workflow.maxToolCallsPerRound
+      ),
+      toolCallingReasoningEffort:
+        rawWorkflow.toolCallingReasoningEffort === "low" ||
+        rawWorkflow.toolCallingReasoningEffort === "medium" ||
+        rawWorkflow.toolCallingReasoningEffort === "high"
+          ? rawWorkflow.toolCallingReasoningEffort
+          : DEFAULT_BRAIN_SETTINGS.workflow.toolCallingReasoningEffort,
     },
     security: {
       allowedWorkspaces,
+      verificationProfiles,
     },
   };
 }

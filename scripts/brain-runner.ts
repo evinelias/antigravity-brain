@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { resolveSafeOrchestratorPath } from "./brain-mcp.ts";
 import { loadBrainSettings, normalizeLimitValue, type BrainSettings, type LimitValue } from "./lib/settings.ts";
 
 export const DEFAULT_MAX_TURNS = 10;
@@ -203,6 +204,7 @@ export function parseApplyResult(
     structuredStopReason === "REJECTED_PATHS" ||
     structuredStopReason === "TOOL_STEP_LIMIT" ||
     structuredStopReason === "TOOL_ERROR_CIRCUIT_BREAKER" ||
+    structuredStopReason === "TOOL_CALL_BUDGET_EXCEEDED" ||
     structuredStopReason === "max_tool_steps_reached" ||
     structuredStopReason === "repeated_tool_error_circuit_breaker";
 
@@ -321,16 +323,19 @@ function resolveBridgePath(workspace: string): string | null {
   return candidates.find((p) => fs.existsSync(p)) ?? candidates[0] ?? null;
 }
 
-function ensureOrchestratorWorkspace(workspace: string): string {
-  const orchDir = path.join(workspace, ".orchestrator");
-  const historyDir = path.join(orchDir, "history");
+export function ensureOrchestratorWorkspace(workspace: string): string {
+  const canonicalRoot = fs.existsSync(path.resolve(workspace))
+    ? fs.realpathSync(path.resolve(workspace))
+    : path.resolve(workspace);
+  const orchDir = resolveSafeOrchestratorPath(canonicalRoot, ".orchestrator");
+  const historyDir = resolveSafeOrchestratorPath(canonicalRoot, ".orchestrator/history");
   fs.mkdirSync(historyDir, { recursive: true });
   for (const [file, fallback] of [
     ["MEMORY.md", "# Project Memory\n"],
     ["NEXT_TASK.md", "# Next Task\n"],
     ["HANDOUT.md", "# Handout\n"],
   ] as const) {
-    const target = path.join(orchDir, file);
+    const target = resolveSafeOrchestratorPath(canonicalRoot, `.orchestrator/${file}`);
     if (!fs.existsSync(target)) fs.writeFileSync(target, fallback, "utf8");
   }
   return orchDir;

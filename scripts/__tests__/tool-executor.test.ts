@@ -9,11 +9,13 @@ import {
   parseOrchestratorStatus,
   parsePatchBlocks,
   parseVerifyCommandArgv,
+  resolveEffectiveProtocol,
   resolveSafeTargetPath,
   resolveSafeWorkspaceReadPath,
   stageAndCommitChanges,
 } from "../brain-mcp.ts";
 import {
+  ensureOrchestratorWorkspace as runnerEnsureOrchestratorWorkspace,
   parseApplyResult,
   parseArgs as parseRunnerArgs,
   runHeadlessLoop,
@@ -123,16 +125,48 @@ describe("Phase 28: safe tool executor primitives", () => {
     expect(orch.ok).toBe(false);
   });
 
-  test("run_verify runs shell-free commands and rejects metacharacters", () => {
+  test("run_verify restricts to approved profiles and rejects unknown profiles", () => {
     const ws = makeTempDir("tool-verify");
     const ctx = makeCtx(ws);
-    const ok = executeToolCall({ id: "v1", name: "run_verify", arguments: { command: "bun --version" } }, ctx);
+    ctx.verificationProfiles = { bun_ver: ["bun", "--version"] };
+
+    const ok = executeToolCall({ id: "v1", name: "run_verify", arguments: { profile: "bun_ver" } }, ctx);
     expect(ok.ok).toBe(true);
     expect(ctx.lastVerifyStatus).toBe("PASS");
 
-    const bad = executeToolCall({ id: "v2", name: "run_verify", arguments: { command: "bun --version && echo hi" } }, ctx);
+    const bad = executeToolCall({ id: "v2", name: "run_verify", arguments: { profile: "rm_rf" } }, ctx);
     expect(bad.ok).toBe(false);
+    expect(bad.output).toMatch(/Unknown verification profile/);
     expect(ctx.lastVerifyStatus).toBe("FAIL");
+  });
+
+  test("list_directory and search_code explore allowed files while hiding protected/secret/escaping symlinks", () => {
+    const base = makeTempDir("tool-explore");
+    const ws = path.join(base, "ws");
+    const outside = path.join(base, "outside");
+    fs.mkdirSync(path.join(ws, "src"), { recursive: true });
+    fs.mkdirSync(path.join(ws, ".orchestrator"), { recursive: true });
+    fs.mkdirSync(outside, { recursive: true });
+    fs.writeFileSync(path.join(ws, "src", "index.ts"), "export const magicToken = 'hello';\n", "utf8");
+    fs.writeFileSync(path.join(ws, ".env"), "magicToken=secret\n", "utf8");
+    fs.writeFileSync(path.join(ws, ".orchestrator", "MEMORY.md"), "magicToken=internal\n", "utf8");
+    fs.writeFileSync(path.join(outside, "ext.ts"), "magicToken=outside\n", "utf8");
+    fs.symlinkSync(outside, path.join(ws, "src", "ext-link"), process.platform === "win32" ? "junction" : "dir");
+
+    const ctx = makeCtx(ws);
+    const listRes = executeToolCall({ id: "l1", name: "list_directory", arguments: { maxDepth: 3 } }, ctx);
+    expect(listRes.ok).toBe(true);
+    expect(listRes.output).toContain("src/index.ts");
+    expect(listRes.output).not.toContain(".env");
+    expect(listRes.output).not.toContain(".orchestrator");
+    expect(listRes.output).not.toContain("ext-link");
+
+    const searchRes = executeToolCall({ id: "s1", name: "search_code", arguments: { query: "magicToken" } }, ctx);
+    expect(searchRes.ok).toBe(true);
+    expect(searchRes.output).toContain("src/index.ts:1:");
+    expect(searchRes.output).not.toContain(".env");
+    expect(searchRes.output).not.toContain("MEMORY.md");
+    expect(searchRes.output).not.toContain("ext.ts");
   });
 });
 
@@ -150,6 +184,7 @@ describe("Phase 28: runToolCallingLoop & SSE delta.tool_calls", () => {
       workspaceRoot: ws,
       stamp: "loop1",
       defaultModel: "brain-code",
+      verificationProfiles: { bun_ver: ["bun", "--version"] },
       deps: DEPS,
       complete: async () => {
         step += 1;
@@ -182,7 +217,7 @@ describe("Phase 28: runToolCallingLoop & SSE delta.tool_calls", () => {
             text: "",
             model: "brain-code",
             elapsedMs: 10,
-            toolCalls: [{ id: "tc3", function: { name: "run_verify", arguments: '{"command":"bun --version"}' } }],
+            toolCalls: [{ id: "tc3", function: { name: "run_verify", arguments: '{"profile":"bun_ver"}' } }],
           };
         }
         return {
@@ -213,6 +248,7 @@ describe("Phase 28: runToolCallingLoop & SSE delta.tool_calls", () => {
       workspaceRoot: ws,
       stamp: "cap",
       defaultModel: "brain-code",
+      verificationProfiles: { bun_ver: ["bun", "--version"] },
       deps: DEPS,
       complete: async () => ({
         text: "",
@@ -233,6 +269,7 @@ describe("Phase 28: runToolCallingLoop & SSE delta.tool_calls", () => {
       workspaceRoot: ws,
       stamp: "brk",
       defaultModel: "brain-code",
+      verificationProfiles: { bun_ver: ["bun", "--version"] },
       deps: DEPS,
       complete: async () => ({
         text: "",
@@ -254,6 +291,7 @@ describe("Phase 28: runToolCallingLoop & SSE delta.tool_calls", () => {
       workspaceRoot: ws,
       stamp: "rej",
       defaultModel: "brain-code",
+      verificationProfiles: { bun_ver: ["bun", "--version"] },
       deps: DEPS,
       complete: async () => {
         s += 1;
@@ -294,6 +332,7 @@ describe("Phase 28: runToolCallingLoop & SSE delta.tool_calls", () => {
       workspaceRoot: ws,
       stamp: "auto",
       defaultModel: "brain-code",
+      verificationProfiles: { bun_ver: ["bun", "--version"] },
       deps: DEPS,
       complete: async () => {
         step += 1;
@@ -337,9 +376,21 @@ describe("Phase 28: runToolCallingLoop & SSE delta.tool_calls", () => {
   });
 
   test("settings sanitization, restartRequired=false, and UI script syntax for toolCallingMode", () => {
-    const s = normalizeBrainSettings({ workflow: { toolCallingMode: "auto", maxToolSteps: 99 } });
+    const s = normalizeBrainSettings({
+      workflow: { toolCallingMode: "auto", maxToolSteps: 99, toolCallingReasoningEffort: "invalid" },
+    });
     expect(s.workflow.toolCallingMode).toBe("auto");
-    expect(s.workflow.maxToolSteps).toBe(25);
+    expect(s.workflow.maxToolSteps).toBe(50);
+    expect(s.workflow.toolCallingReasoningEffort).toBe("medium");
+
+    const defaults = normalizeBrainSettings({});
+    expect(defaults.execution.aistudioFirstEventTimeoutSec).toBe(60);
+    expect(defaults.workflow.maxToolSteps).toBe(16);
+    expect(defaults.workflow.toolCallingReasoningEffort).toBe("medium");
+
+    expect(resolveEffectiveProtocol("auto", "web-only", "auto")).toBe("legacy");
+    expect(resolveEffectiveProtocol("auto", "dual", "legacy")).toBe("native");
+    expect(resolveEffectiveProtocol("auto", "aistudio-only", "legacy")).toBe("native");
 
     const prev = normalizeBrainSettings({});
     expect(computeSettingsRestartRequired(prev, s, true)).toEqual([]);
@@ -347,10 +398,104 @@ describe("Phase 28: runToolCallingLoop & SSE delta.tool_calls", () => {
     const html = renderControlPanelHtml();
     expect(html).toContain("setToolCallingMode");
     expect(html).toContain("setMaxToolSteps");
+    expect(html).toContain("setToolCallingReasoningEffort");
     const scriptMatches = Array.from(html.matchAll(/<script>([\s\S]*?)<\/script>/gi));
     for (const m of scriptMatches) {
       expect(() => new Function(m[1])).not.toThrow();
     }
+  });
+});
+
+describe("Phase 30 & 30b: protected-prefix symlink guard, runner bootstrap, and tool-call budgets", () => {
+  test("resolveSafeTargetPath blocks symlinks inside workspace pointing to .orchestrator or .env", () => {
+    const ws = makeTempDir("prot-sym");
+    fs.mkdirSync(path.join(ws, "src"), { recursive: true });
+    fs.mkdirSync(path.join(ws, ".orchestrator"), { recursive: true });
+    fs.writeFileSync(path.join(ws, ".orchestrator", "MEMORY.md"), "mem\n", "utf8");
+    fs.writeFileSync(path.join(ws, ".env"), "SECRET=1\n", "utf8");
+
+    fs.symlinkSync(path.join(ws, ".orchestrator"), path.join(ws, "src", "state"), process.platform === "win32" ? "junction" : "dir");
+    expect(() => resolveSafeTargetPath(ws, "src/state/MEMORY.md")).toThrow(/Protected path/i);
+
+    try {
+      fs.symlinkSync(path.join(ws, ".env"), path.join(ws, "src", "leak.txt"), "file");
+      expect(() => resolveSafeTargetPath(ws, "src/leak.txt")).toThrow(/Protected env/i);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== "EPERM" && code !== "EACCES") throw err;
+    }
+  });
+
+  test("brain-runner ensureOrchestratorWorkspace rejects symlinked .orchestrator escaping workspace", () => {
+    const base = makeTempDir("runner-orch-sym");
+    const ws = path.join(base, "ws");
+    const outside = path.join(base, "outside");
+    fs.mkdirSync(ws, { recursive: true });
+    fs.mkdirSync(outside, { recursive: true });
+    fs.symlinkSync(outside, path.join(ws, ".orchestrator"), process.platform === "win32" ? "junction" : "dir");
+
+    expect(() => runnerEnsureOrchestratorWorkspace(ws)).toThrow(/escapes/i);
+  });
+
+  test("runToolCallingLoop enforces maxToolCallsPerRound & maxToolCalls and brain-runner fails closed", async () => {
+    const ws = makeTempDir("tool-budget");
+    fs.writeFileSync(path.join(ws, "a.ts"), "a\n", "utf8");
+
+    const perRound = await runToolCallingLoop({
+      mode: "native",
+      maxToolSteps: 5,
+      maxToolCalls: 10,
+      maxToolCallsPerRound: 1,
+      systemPrompt: "sys",
+      userPrompt: "budget",
+      workspaceRoot: ws,
+      stamp: "b1",
+      defaultModel: "brain-code",
+      deps: DEPS,
+      complete: async () => ({
+        text: "",
+        model: "brain-code",
+        elapsedMs: 5,
+        toolCalls: [
+          { id: "t1", function: { name: "read_file", arguments: '{"path":"a.ts"}' } },
+          { id: "t2", function: { name: "read_file", arguments: '{"path":"a.ts"}' } },
+        ],
+      }),
+    });
+    expect(perRound.stopReason).toBe("TOOL_CALL_BUDGET_EXCEEDED");
+    expect(perRound.shouldStop).toBe(true);
+
+    const cumulative = await runToolCallingLoop({
+      mode: "native",
+      maxToolSteps: 5,
+      maxToolCalls: 1,
+      maxToolCallsPerRound: 4,
+      systemPrompt: "sys",
+      userPrompt: "budget2",
+      workspaceRoot: ws,
+      stamp: "b2",
+      defaultModel: "brain-code",
+      deps: DEPS,
+      complete: async () => ({
+        text: "",
+        model: "brain-code",
+        elapsedMs: 5,
+        toolCalls: [{ id: "t1", function: { name: "read_file", arguments: '{"path":"a.ts"}' } }],
+      }),
+    });
+    expect(cumulative.stopReason).toBe("TOOL_CALL_BUDGET_EXCEEDED");
+    expect(cumulative.toolCallsUsed).toBe(1);
+
+    const parsed = parseApplyResult({
+      content: [{ type: "text", text: "Status: CONTINUE" }],
+      structuredContent: {
+        parsedStatus: "CONTINUE",
+        shouldStop: true,
+        stopReason: "TOOL_CALL_BUDGET_EXCEEDED",
+      },
+    });
+    expect(parsed.shouldHalt).toBe(true);
+    expect(parsed.haltReason).toBe("TOOL_CALL_BUDGET_EXCEEDED");
   });
 });
 

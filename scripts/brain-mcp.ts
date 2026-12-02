@@ -177,13 +177,17 @@ export function resolveSafeWorkspaceReadPath(workspaceRoot: string, relPath: str
     throw new Error(`Read symlink escapes workspace root: ${trimmed}`);
   }
   const relNorm = normalizeRelPosix(path.relative(absRoot, canonicalTarget));
-  const baseName = relNorm.split("/").pop() || "";
-  if (
-    READ_BLOCKED_PREFIXES.some((prefix) => relNorm === prefix || relNorm.startsWith(`${prefix}/`)) ||
-    baseName === ".env" ||
-    baseName.startsWith(".env.")
-  ) {
-    throw new Error(`Sensitive path blocked from reading: ${relNorm}`);
+  const canonicalRelNorm = normalizeRelPosix(path.relative(absRoot, canonicalTarget));
+  const lexicalRelNorm = normalizeRelPosix(relFromRoot);
+  for (const candidateRel of [lexicalRelNorm, canonicalRelNorm]) {
+    const baseName = candidateRel.split("/").pop() || "";
+    if (
+      READ_BLOCKED_PREFIXES.some((prefix) => candidateRel === prefix || candidateRel.startsWith(`${prefix}/`)) ||
+      baseName === ".env" ||
+      baseName.startsWith(".env.")
+    ) {
+      throw new Error(`Sensitive path blocked from reading: ${relNorm}`);
+    }
   }
   return canonicalTarget;
 }
@@ -644,14 +648,17 @@ export function resolveSafeTargetPath(
   }
 
   const relNorm = normalizeRelPosix(relFromRoot);
-  const segments = relNorm.split("/");
-  const baseName = segments[segments.length - 1] || "";
+  const canonicalRelNorm = normalizeRelPosix(path.relative(canonicalRoot, canonicalTarget));
 
-  if (PROTECTED_PREFIXES.some((prefix) => relNorm === prefix || relNorm.startsWith(`${prefix}/`))) {
-    throw new Error(`Protected path blocked: ${relNorm}`);
-  }
-  if (baseName === ".env" || baseName.startsWith(".env.")) {
-    throw new Error(`Protected env file blocked: ${relNorm}`);
+  for (const candidateRel of [relNorm, canonicalRelNorm]) {
+    const segs = candidateRel.split("/");
+    const base = segs[segs.length - 1] || "";
+    if (PROTECTED_PREFIXES.some((prefix) => candidateRel === prefix || candidateRel.startsWith(`${prefix}/`))) {
+      throw new Error(`Protected path blocked: ${candidateRel}`);
+    }
+    if (base === ".env" || base.startsWith(".env.")) {
+      throw new Error(`Protected env file blocked: ${candidateRel}`);
+    }
   }
 
   if (allowlist && allowlist.length > 0) {
@@ -677,6 +684,7 @@ export interface ApplyStructuredContent {
   repairAttempts: number;
   protocolUsed: "legacy" | "auto" | "native" | "auto-fallback-legacy";
   toolSteps: number;
+  toolCallsUsed: number;
 }
 
 export function buildApplyStructuredContent(opts: {
@@ -689,6 +697,7 @@ export function buildApplyStructuredContent(opts: {
   repairAttempts?: number;
   protocolUsed: ApplyStructuredContent["protocolUsed"];
   toolSteps?: number;
+  toolCallsUsed?: number;
 }): ApplyStructuredContent {
   return {
     parsedStatus: opts.parsedStatus,
@@ -703,7 +712,20 @@ export function buildApplyStructuredContent(opts: {
     repairAttempts: opts.repairAttempts ?? 0,
     protocolUsed: opts.protocolUsed,
     toolSteps: opts.toolSteps ?? 0,
+    toolCallsUsed: opts.toolCallsUsed ?? 0,
   };
+}
+
+export function resolveEffectiveProtocol(
+  requested: "legacy" | "auto" | "native" | undefined,
+  providerMode: "dual" | "web-only" | "aistudio-only",
+  configuredMode: "legacy" | "auto" | "native"
+): "legacy" | "auto" | "native" {
+  const mode = requested ?? configuredMode;
+  if (mode === "auto") {
+    return providerMode === "web-only" ? "legacy" : "native";
+  }
+  return mode;
 }
 
 export interface AppliedFileManifest {
@@ -1090,6 +1112,7 @@ async function streamOmniRouteCompletion(opts: {
   messages: Array<Record<string, unknown>>;
   tools?: unknown[];
   toolChoice?: string;
+  reasoningEffort?: "low" | "medium" | "high";
   timeoutMs: number;
   heartbeatMs?: number;
   extra?: McpExtraContext;
@@ -1134,7 +1157,7 @@ async function streamOmniRouteCompletion(opts: {
       },
       body: JSON.stringify({
         model: opts.model,
-        reasoning_effort: "high",
+        reasoning_effort: opts.reasoningEffort ?? "high",
         stream: true,
         messages: opts.messages,
         ...(Array.isArray(opts.tools) && opts.tools.length > 0
@@ -1527,7 +1550,11 @@ server.registerTool(
 
     const targetModel = model?.trim() || defaultModel;
     const brainSettings = loadBrainSettings(BRAIN_HOME);
-    const effectiveProtocol = protocol ?? brainSettings.workflow.toolCallingMode;
+    const effectiveProtocol = resolveEffectiveProtocol(
+      protocol,
+      brainSettings.providerMode,
+      brainSettings.workflow.toolCallingMode
+    );
     const timeoutMs =
       Number(process.env.OMNIROUTE_APPLY_TIMEOUT_MS) || brainSettings.execution.requestTimeoutSec * 1000;
 
@@ -1535,8 +1562,7 @@ server.registerTool(
       const stamp = new Date().toISOString().replace(/[:.]/g, "-");
       const toolSystemPrompt = [
         "You are Brain Code (Antigravity Brain 2.0), an autonomous coding agent.",
-        "Use read_file to inspect files, apply_patch to edit files, and run_verify to test changes.",
-        verifyCmd ? `When ready, verify with run_verify using command: ${verifyCmd}` : "",
+        "Use list_directory and search_code to explore, read_file to inspect files, apply_patch to edit files, and run_verify (profile: 'tests' | 'typecheck' | 'build' | 'default') to verify changes.",
         "Finish with a concise summary and trailing line: ORCHESTRATOR_STATUS: CONTINUE | DONE | NEED_HUMAN",
       ]
         .filter(Boolean)
@@ -1545,6 +1571,10 @@ server.registerTool(
       const loopRes = await runToolCallingLoop({
         mode: effectiveProtocol,
         maxToolSteps: brainSettings.workflow.maxToolSteps,
+        maxToolCalls: brainSettings.workflow.maxToolCalls,
+        maxToolCallsPerRound: brainSettings.workflow.maxToolCallsPerRound,
+        verificationProfiles: brainSettings.security.verificationProfiles,
+        defaultVerifyCmd: verifyCmd,
         systemPrompt: toolSystemPrompt,
         userPrompt: contextSections.join("\n\n---\n\n"),
         workspaceRoot: targetRoot,
@@ -1572,6 +1602,7 @@ server.registerTool(
             messages,
             tools,
             toolChoice,
+            reasoningEffort: brainSettings.workflow.toolCallingReasoningEffort,
             timeoutMs,
             heartbeatMs: brainSettings.execution.mcpProgressHeartbeatMs,
             extra: extra as McpExtraContext,
@@ -1625,6 +1656,7 @@ server.registerTool(
           repairAttempts: 0,
           protocolUsed,
           toolSteps: loopRes.toolSteps,
+          toolCallsUsed: loopRes.toolCallsUsed,
         }),
       };
     }
