@@ -188,17 +188,45 @@ export function acquireRunnerLock(
   const claimPath = `${lockPath}.stale.${process.pid}.${Math.random().toString(36).slice(2, 8)}`;
   try {
     fs.renameSync(lockPath, claimPath);
-    try {
-      fs.unlinkSync(claimPath);
-    } catch {
-      // Ignore cleanup failure on claimed stale file
-    }
   } catch (renameErr) {
     const code = (renameErr as NodeJS.ErrnoException)?.code;
     if (code !== "ENOENT") {
       throw renameErr;
     }
-    // Another contender already claimed/removed the stale lock; fall through to tryCreate() which fails closed if contended
+    tryCreate();
+    return;
+  }
+
+  // Verify the claimed file is still the same stale lock (prevent TOCTOU replacement by a live runner)
+  let claimed: Partial<RunnerLockMetadata> | null = null;
+  try {
+    claimed = JSON.parse(fs.readFileSync(claimPath, "utf8")) as Partial<RunnerLockMetadata>;
+  } catch {
+    claimed = null;
+  }
+  const sameInspectedLock =
+    claimed !== null &&
+    claimed.pid === existing?.pid &&
+    claimed.runId === existing?.runId &&
+    claimed.startedAt === existing?.startedAt;
+  const claimedLive =
+    claimed !== null && typeof claimed.pid === "number" && claimed.pid > 0 && isAlive(claimed.pid);
+
+  if (claimedLive || (!sameInspectedLock && existing !== null)) {
+    try {
+      fs.renameSync(claimPath, lockPath);
+    } catch {
+      // Best-effort restore
+    }
+    throw new Error(
+      `Lock changed during stale-lock reclamation (claimed PID ${claimed?.pid ?? "unknown"}); failing closed`
+    );
+  }
+
+  try {
+    fs.unlinkSync(claimPath);
+  } catch {
+    // Ignore cleanup failure on claimed stale file
   }
   tryCreate();
 }

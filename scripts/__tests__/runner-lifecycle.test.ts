@@ -223,4 +223,52 @@ describe("Phase 45: runner lifecycle, locking, resume, and exit codes", () => {
     releaseRunnerLock(lockPath, "winner-2");
     expect(fs.existsSync(lockPath)).toBe(false);
   });
+
+  test("Phase 47 P1 fix: acquireRunnerLock fails closed if lock is replaced with a live runner between inspect and rename", () => {
+    const ws = makeTempDir("runner-lock-toctou");
+    const lockPath = path.join(ws, ".orchestrator", "runner.lock");
+
+    // Seed initial stale lock (PID 1111)
+    acquireRunnerLock(lockPath, {
+      pid: 1111,
+      runId: "stale-1",
+      workspace: ws,
+      startedAt: new Date().toISOString(),
+    });
+
+    // Simulate TOCTOU race: during isPidAlive(1111) check, another live runner (PID 4444) replaces lockPath
+    let checkCount = 0;
+    expect(() =>
+      acquireRunnerLock(
+        lockPath,
+        { pid: 2222, runId: "racer-2", workspace: ws, startedAt: new Date().toISOString() },
+        {
+          isPidAlive: (pid) => {
+            checkCount += 1;
+            if (checkCount === 1 && pid === 1111) {
+              // Live runner 4444 sneaks in before renameSync
+              fs.writeFileSync(
+                lockPath,
+                JSON.stringify({
+                  pid: 4444,
+                  runId: "live-4444",
+                  workspace: ws,
+                  startedAt: new Date().toISOString(),
+                }),
+                "utf8"
+              );
+              return false;
+            }
+            return pid === 4444;
+          },
+        }
+      )
+    ).toThrow(/failing closed|Active runner lock/i);
+
+    // Live runner's lock must be preserved intact
+    const preserved = JSON.parse(fs.readFileSync(lockPath, "utf8")) as { pid: number; runId: string };
+    expect(preserved.pid).toBe(4444);
+    expect(preserved.runId).toBe("live-4444");
+    releaseRunnerLock(lockPath, "live-4444");
+  });
 });

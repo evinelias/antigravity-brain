@@ -264,6 +264,24 @@ describe("Phase 37: REVIEW.md placeholder parser & unanimous DONE gate", () => {
       p1Count: 2,
       p2Count: 0,
     });
+
+    const parenthesizedHeadings = [
+      "## Verdict",
+      "APPROVE_WITH_NOTES",
+      "## Findings",
+      "### [P0] (Critical/Security/Data-loss)",
+      "None.",
+      "### [P1] (Bug/Contract/Reliability)",
+      "None.",
+      "### [P2] (Minor/Maintainability)",
+      "None.",
+    ].join("\n");
+    expect(parseReviewSummary(parenthesizedHeadings)).toEqual({
+      verdict: "APPROVE_WITH_NOTES",
+      p0Count: 0,
+      p1Count: 0,
+      p2Count: 0,
+    });
   });
 
   test("evaluateUnanimousDoneGate enforces unanimous Neon + ChatGPT DONE agreement", () => {

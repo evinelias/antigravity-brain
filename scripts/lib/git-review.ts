@@ -723,7 +723,7 @@ export function parseReviewSummary(markdown: string): ParsedReviewSummary {
         if (
           remainder &&
           !isEmptyOrNegativeFindingLine(remainder) &&
-          !/^(critical|bug|minor|findings|issues)\b/i.test(remainder)
+          !/^\(?(critical|bug|minor|findings|issues)\b/i.test(remainder)
         ) {
           counts[key] += 1;
         }
