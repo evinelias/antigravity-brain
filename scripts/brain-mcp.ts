@@ -685,6 +685,7 @@ export interface ApplyStructuredContent {
   protocolUsed: "legacy" | "auto" | "native" | "auto-fallback-legacy";
   toolSteps: number;
   toolCallsUsed: number;
+  protocolFallbackReason?: string;
 }
 
 export function buildApplyStructuredContent(opts: {
@@ -698,6 +699,7 @@ export function buildApplyStructuredContent(opts: {
   protocolUsed: ApplyStructuredContent["protocolUsed"];
   toolSteps?: number;
   toolCallsUsed?: number;
+  protocolFallbackReason?: string;
 }): ApplyStructuredContent {
   return {
     parsedStatus: opts.parsedStatus,
@@ -713,6 +715,7 @@ export function buildApplyStructuredContent(opts: {
     protocolUsed: opts.protocolUsed,
     toolSteps: opts.toolSteps ?? 0,
     toolCallsUsed: opts.toolCallsUsed ?? 0,
+    ...(opts.protocolFallbackReason ? { protocolFallbackReason: opts.protocolFallbackReason } : {}),
   };
 }
 
@@ -726,6 +729,35 @@ export function resolveEffectiveProtocol(
     return providerMode === "web-only" ? "legacy" : "native";
   }
   return mode;
+}
+
+const AUTO_FALLBACK_ERROR_RE =
+  /(?:502|503|504|bad gateway|service unavailable|gateway timeout|timed?\s*out|timeout|first_event_timeout|abort|tool_?calls?|unsupported|does not support tools)/i;
+
+export function shouldFallbackAutoNativeToLegacy(opts: {
+  requestedProtocol: "legacy" | "auto" | "native";
+  effectiveProtocol: "legacy" | "auto" | "native";
+  error?: unknown;
+  toolCallsUsed?: number;
+  appliedCount?: number;
+}): { fallback: boolean; reason?: string } {
+  if (opts.requestedProtocol !== "auto" || opts.effectiveProtocol === "legacy") {
+    return { fallback: false };
+  }
+  if ((opts.appliedCount ?? 0) > 0) {
+    return { fallback: false };
+  }
+  if (opts.error !== undefined) {
+    const msg = opts.error instanceof Error ? opts.error.message : String(opts.error);
+    if (AUTO_FALLBACK_ERROR_RE.test(msg)) {
+      return { fallback: true, reason: `native_upstream_error: ${msg.slice(0, 140)}` };
+    }
+    return { fallback: false };
+  }
+  if ((opts.toolCallsUsed ?? 0) === 0) {
+    return { fallback: true, reason: "native_zero_tool_calls" };
+  }
+  return { fallback: false };
 }
 
 export interface AppliedFileManifest {
@@ -1550,6 +1582,7 @@ server.registerTool(
 
     const targetModel = model?.trim() || defaultModel;
     const brainSettings = loadBrainSettings(BRAIN_HOME);
+    const requestedProtocol = protocol ?? brainSettings.workflow.toolCallingMode;
     const effectiveProtocol = resolveEffectiveProtocol(
       protocol,
       brainSettings.providerMode,
@@ -1557,6 +1590,11 @@ server.registerTool(
     );
     const timeoutMs =
       Number(process.env.OMNIROUTE_APPLY_TIMEOUT_MS) || brainSettings.execution.requestTimeoutSec * 1000;
+
+    let protocolFallbackReason: string | undefined;
+    let rawResponse = "";
+    let routedModel = targetModel;
+    let elapsedMs = 0;
 
     if (effectiveProtocol !== "legacy") {
       const stamp = new Date().toISOString().replace(/[:.]/g, "-");
@@ -1568,121 +1606,155 @@ server.registerTool(
         .filter(Boolean)
         .join("\n");
 
-      const loopRes = await runToolCallingLoop({
-        mode: effectiveProtocol,
-        maxToolSteps: brainSettings.workflow.maxToolSteps,
-        maxToolCalls: brainSettings.workflow.maxToolCalls,
-        maxToolCallsPerRound: brainSettings.workflow.maxToolCallsPerRound,
-        verificationProfiles: brainSettings.security.verificationProfiles,
-        defaultVerifyCmd: verifyCmd,
-        systemPrompt: toolSystemPrompt,
-        userPrompt: contextSections.join("\n\n---\n\n"),
-        workspaceRoot: targetRoot,
-        allowlist: targetFiles,
-        dryRun: Boolean(dryRun),
-        stamp,
-        turn,
-        maxTurns,
-        defaultModel: targetModel,
-        deps: {
-          resolveSafeWorkspaceReadPath,
-          resolveSafeTargetPath,
-          stageAndCommitChanges,
-          parseVerifyCommandArgv,
-          parseFileBlocks,
-          parsePatchBlocks,
-          parseOrchestratorStatus,
-          evaluateStopGuardrail,
-        },
-        complete: async ({ messages, tools, toolChoice }) => {
-          return streamOmniRouteCompletion({
-            baseUrl,
-            apiKey: rawKey,
-            model: targetModel,
-            messages,
-            tools,
-            toolChoice,
-            reasoningEffort: brainSettings.workflow.toolCallingReasoningEffort,
-            timeoutMs,
-            heartbeatMs: brainSettings.execution.mcpProgressHeartbeatMs,
-            extra: extra as McpExtraContext,
-          });
-        },
-      });
-
-      const archiveFileName = `${stamp}-apply-v2.md`;
-      const archiveAbs = path.join(historyDir, archiveFileName);
-      const archiveRel = normalizeRelPosix(path.relative(targetRoot, archiveAbs));
-      await writeFile(archiveAbs, (loopRes.finalText || loopRes.stopReason) + "\n", "utf8");
-
-      const manifestLines = [
-        `Model: ${loopRes.routedModel}`,
-        `Protocol: ${effectiveProtocol}`,
-        `ToolSteps: ${loopRes.toolSteps}`,
-        `ElapsedMs: ${loopRes.elapsedMs}`,
-        `DryRun: ${Boolean(dryRun)}`,
-        `Status: ${loopRes.parsedStatus}`,
-        `ShouldStop: ${loopRes.shouldStop}`,
-        `StopReason: ${loopRes.stopReason}`,
-        `ArchivePath: ${archiveRel}`,
-        `AppliedCount: ${loopRes.applied.length}`,
-        `VerifyStatus: ${loopRes.verifyStatus}`,
-      ];
-      if (loopRes.applied.length > 0) {
-        manifestLines.push("Files:");
-        for (const f of loopRes.applied) {
-          manifestLines.push(
-            `- ${f.path} (${f.action}, ${f.lines} lines, ${f.bytes} bytes${f.backupPath ? `, backup: ${f.backupPath}` : ""})`
-          );
+      let loopRes: Awaited<ReturnType<typeof runToolCallingLoop>> | null = null;
+      try {
+        loopRes = await runToolCallingLoop({
+          mode: effectiveProtocol,
+          maxToolSteps: brainSettings.workflow.maxToolSteps,
+          maxToolCalls: brainSettings.workflow.maxToolCalls,
+          maxToolCallsPerRound: brainSettings.workflow.maxToolCallsPerRound,
+          verificationProfiles: brainSettings.security.verificationProfiles,
+          defaultVerifyCmd: verifyCmd,
+          systemPrompt: toolSystemPrompt,
+          userPrompt: contextSections.join("\n\n---\n\n"),
+          workspaceRoot: targetRoot,
+          allowlist: targetFiles,
+          dryRun: Boolean(dryRun),
+          stamp,
+          turn,
+          maxTurns,
+          defaultModel: targetModel,
+          deps: {
+            resolveSafeWorkspaceReadPath,
+            resolveSafeTargetPath,
+            stageAndCommitChanges,
+            parseVerifyCommandArgv,
+            parseFileBlocks,
+            parsePatchBlocks,
+            parseOrchestratorStatus,
+            evaluateStopGuardrail,
+          },
+          complete: async ({ messages, tools, toolChoice }) => {
+            return streamOmniRouteCompletion({
+              baseUrl,
+              apiKey: rawKey,
+              model: targetModel,
+              messages,
+              tools,
+              toolChoice,
+              reasoningEffort: brainSettings.workflow.toolCallingReasoningEffort,
+              timeoutMs,
+              heartbeatMs: brainSettings.execution.mcpProgressHeartbeatMs,
+              extra: extra as McpExtraContext,
+            });
+          },
+        });
+      } catch (err) {
+        const decision = shouldFallbackAutoNativeToLegacy({
+          requestedProtocol,
+          effectiveProtocol,
+          error: err,
+          appliedCount: 0,
+        });
+        if (!decision.fallback) {
+          return errorResult(err instanceof Error ? err.message : String(err));
         }
+        protocolFallbackReason = decision.reason;
       }
-      if (loopRes.rejectedPaths.length > 0) {
-        manifestLines.push("RejectedPaths:");
-        for (const r of loopRes.rejectedPaths) {
-          manifestLines.push(`- ${r.path}: ${r.reason}`);
-        }
-      }
-      const protocolUsed =
-        effectiveProtocol === "auto" && loopRes.toolSteps === 0 ? "auto-fallback-legacy" : effectiveProtocol;
-      return {
-        content: [{ type: "text" as const, text: manifestLines.join("\n") }],
-        structuredContent: buildApplyStructuredContent({
-          parsedStatus: loopRes.parsedStatus,
-          shouldStop: loopRes.shouldStop,
-          stopReason: loopRes.stopReason,
-          appliedFiles: loopRes.applied.map((f) => f.path),
-          rejectedPaths: loopRes.rejectedPaths.map((r) => `${r.path}: ${r.reason}`),
-          verifyStatus: loopRes.verifyStatus,
-          repairAttempts: 0,
-          protocolUsed,
-          toolSteps: loopRes.toolSteps,
+
+      if (loopRes) {
+        const decision = shouldFallbackAutoNativeToLegacy({
+          requestedProtocol,
+          effectiveProtocol,
           toolCallsUsed: loopRes.toolCallsUsed,
-        }),
-      };
+          appliedCount: loopRes.applied.length,
+        });
+        if (decision.fallback) {
+          protocolFallbackReason = decision.reason;
+          const hasLegacyBlocks =
+            parseFileBlocks(loopRes.finalText).length > 0 || parsePatchBlocks(loopRes.finalText).length > 0;
+          if (hasLegacyBlocks) {
+            rawResponse = loopRes.finalText;
+            routedModel = loopRes.routedModel;
+            elapsedMs = loopRes.elapsedMs;
+          }
+          loopRes = null;
+        }
+      }
+
+      if (loopRes) {
+        const archiveFileName = `${stamp}-apply-v2.md`;
+        const archiveAbs = path.join(historyDir, archiveFileName);
+        const archiveRel = normalizeRelPosix(path.relative(targetRoot, archiveAbs));
+        await writeFile(archiveAbs, (loopRes.finalText || loopRes.stopReason) + "\n", "utf8");
+
+        const manifestLines = [
+          `Model: ${loopRes.routedModel}`,
+          `Protocol: ${effectiveProtocol}`,
+          `ToolSteps: ${loopRes.toolSteps}`,
+          `ElapsedMs: ${loopRes.elapsedMs}`,
+          `DryRun: ${Boolean(dryRun)}`,
+          `Status: ${loopRes.parsedStatus}`,
+          `ShouldStop: ${loopRes.shouldStop}`,
+          `StopReason: ${loopRes.stopReason}`,
+          `ArchivePath: ${archiveRel}`,
+          `AppliedCount: ${loopRes.applied.length}`,
+          `VerifyStatus: ${loopRes.verifyStatus}`,
+        ];
+        if (loopRes.applied.length > 0) {
+          manifestLines.push("Files:");
+          for (const f of loopRes.applied) {
+            manifestLines.push(
+              `- ${f.path} (${f.action}, ${f.lines} lines, ${f.bytes} bytes${f.backupPath ? `, backup: ${f.backupPath}` : ""})`
+            );
+          }
+        }
+        if (loopRes.rejectedPaths.length > 0) {
+          manifestLines.push("RejectedPaths:");
+          for (const r of loopRes.rejectedPaths) {
+            manifestLines.push(`- ${r.path}: ${r.reason}`);
+          }
+        }
+        const protocolUsed =
+          effectiveProtocol === "auto" && loopRes.toolSteps === 0 ? "auto-fallback-legacy" : effectiveProtocol;
+        return {
+          content: [{ type: "text" as const, text: manifestLines.join("\n") }],
+          structuredContent: buildApplyStructuredContent({
+            parsedStatus: loopRes.parsedStatus,
+            shouldStop: loopRes.shouldStop,
+            stopReason: loopRes.stopReason,
+            appliedFiles: loopRes.applied.map((f) => f.path),
+            rejectedPaths: loopRes.rejectedPaths.map((r) => `${r.path}: ${r.reason}`),
+            verifyStatus: loopRes.verifyStatus,
+            repairAttempts: 0,
+            protocolUsed,
+            toolSteps: loopRes.toolSteps,
+            toolCallsUsed: loopRes.toolCallsUsed,
+          }),
+        };
+      }
     }
 
-    let rawResponse = "";
-    let routedModel = targetModel;
-    let elapsedMs = 0;
-
-    try {
-      const streamed = await streamOmniRouteCompletion({
-        baseUrl,
-        apiKey: rawKey,
-        model: targetModel,
-        messages: [
-          { role: "system", content: APPLY_SYSTEM_PROMPT },
-          { role: "user", content: contextSections.join("\n\n---\n\n") },
-        ],
-        timeoutMs,
-        heartbeatMs: brainSettings.execution.mcpProgressHeartbeatMs,
-        extra: extra as McpExtraContext,
-      });
-      rawResponse = streamed.text;
-      routedModel = streamed.model;
-      elapsedMs = streamed.elapsedMs;
-    } catch (err) {
-      return errorResult(err instanceof Error ? err.message : String(err));
+    if (!rawResponse) {
+      try {
+        const streamed = await streamOmniRouteCompletion({
+          baseUrl,
+          apiKey: rawKey,
+          model: targetModel,
+          messages: [
+            { role: "system", content: APPLY_SYSTEM_PROMPT },
+            { role: "user", content: contextSections.join("\n\n---\n\n") },
+          ],
+          timeoutMs,
+          heartbeatMs: brainSettings.execution.mcpProgressHeartbeatMs,
+          extra: extra as McpExtraContext,
+        });
+        rawResponse = streamed.text;
+        routedModel = streamed.model;
+        elapsedMs = streamed.elapsedMs;
+      } catch (err) {
+        return errorResult(err instanceof Error ? err.message : String(err));
+      }
     }
 
     if (!rawResponse) {
@@ -1880,6 +1952,7 @@ server.registerTool(
       `ArchivePath: ${archiveRel}`,
       `AppliedCount: ${applied.length}`,
       `VerifyStatus: ${verifyStatus}`,
+      ...(protocolFallbackReason ? [`ProtocolFallbackReason: ${protocolFallbackReason}`] : []),
       ...(repairAttempts > 0 ? [`RepairAttempts: ${repairAttempts}`] : []),
     ];
 
@@ -1913,6 +1986,7 @@ server.registerTool(
         repairAttempts,
         protocolUsed: "legacy",
         toolSteps: 0,
+        ...(protocolFallbackReason ? { protocolFallbackReason } : {}),
       }),
     };
   }

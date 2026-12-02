@@ -53,7 +53,7 @@ describe("settings persistence, validation, and reset", () => {
         mcpProgressHeartbeatMs: 999999,
       },
     });
-    expect(sanitized.providerMode).toBe("dual");
+    expect(sanitized.providerMode).toBe("web-only");
     expect(sanitized.routing.thinkPrimary).toBe("gemini-web");
     expect(sanitized.routing.webModel).toBe(DEFAULT_BRAIN_SETTINGS.routing.webModel);
     expect(sanitized.routing.aistudioModel).toBe("custom-model");
@@ -77,8 +77,8 @@ describe("provider-mode routing, restart detection, and circuit breaker", () => 
         expect(combos["brain-code"]).toHaveLength(2);
       } else if (mode === "web-only") {
         expect(ep).toEqual({ geminiWeb: true, aistudio: false });
-        expect(combos["brain-think"]).toEqual([s.routing.webModel]);
-        expect(combos["brain-code"]).toEqual([s.routing.webModel]);
+        expect(combos["brain-think"]).toEqual([s.routing.webThinkModel]);
+        expect(combos["brain-code"]).toEqual([s.routing.webCodeModel, s.routing.webThinkModel]);
       } else {
         expect(ep).toEqual({ geminiWeb: false, aistudio: true });
         expect(combos["brain-think"]).toEqual([s.routing.aistudioModel]);

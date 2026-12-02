@@ -530,28 +530,41 @@ async function syncBrainCombo(): Promise<{ ok: boolean; models: string[]; messag
     ? await fetchModels(`http://127.0.0.1:${GEMINI_WEB_PORT}/v1/models`, geminiKey)
     : [];
 
-  let geminiRef: string | null = null;
+  let geminiThinkRef: string | null = null;
+  let geminiCodeRef: string | null = null;
   let aiRef: string | null = null;
   const errors: string[] = [];
 
   if (enabled.geminiWeb && geminiModels.length > 0) {
-    const best = pickBestModel(geminiModels, [
+    const bestThink = pickBestModel(geminiModels, [
+      settings.routing.webThinkModel,
       settings.routing.webModel,
       "gemini-4-neon-thinking",
       "gemini-4-neon",
       "gemini-4-hydrogen-thinking",
       "gemini-3.6-flash-thinking",
     ]);
-    if (best) {
+    const bestCode = pickBestModel(geminiModels, [
+      settings.routing.webCodeModel,
+      "gemini-4-hydrogen",
+      "gemini-4-neon-thinking",
+      "gemini-4-neon",
+      "gemini-3.6-flash",
+    ]);
+    if (bestThink) {
       const wired = await upsertProviderAndConnection(cookie, {
         name: "Gemini Web Local",
         prefix: "gemini-web-local",
         baseUrl: `http://127.0.0.1:${GEMINI_WEB_PORT}/v1`,
         apiKey: geminiKey || "local-key",
-        defaultModel: best,
+        defaultModel: bestThink,
       });
-      if (wired) geminiRef = wired.modelRef;
-      else errors.push("Failed to wire gemini-web-local node in OmniRoute.");
+      if (wired) {
+        geminiThinkRef = wired.modelRef;
+        geminiCodeRef = bestCode ? `${wired.providerId}/${bestCode}` : wired.modelRef;
+      } else {
+        errors.push("Failed to wire gemini-web-local node in OmniRoute.");
+      }
     }
   }
 
@@ -576,24 +589,33 @@ async function syncBrainCombo(): Promise<{ ok: boolean; models: string[]; messag
     }
   }
 
-  const orderRefs = (primary: "gemini-web" | "aistudio"): string[] => {
-    const ordered = primary === "aistudio" ? [aiRef, geminiRef] : [geminiRef, aiRef];
+  const orderRefs = (primary: "gemini-web" | "aistudio", gemRef: string | null): string[] => {
+    const ordered = primary === "aistudio" ? [aiRef, gemRef] : [gemRef, aiRef];
     return ordered.filter((r): r is string => Boolean(r));
   };
 
+  const webCodeChain =
+    geminiCodeRef && geminiThinkRef && geminiCodeRef !== geminiThinkRef
+      ? [geminiCodeRef, geminiThinkRef]
+      : geminiCodeRef
+        ? [geminiCodeRef]
+        : geminiThinkRef
+          ? [geminiThinkRef]
+          : [];
+
   const thinkModels =
     settings.providerMode === "web-only"
-      ? (geminiRef ? [geminiRef] : [])
+      ? (geminiThinkRef ? [geminiThinkRef] : [])
       : settings.providerMode === "aistudio-only"
         ? (aiRef ? [aiRef] : [])
-        : orderRefs(settings.routing.thinkPrimary);
+        : orderRefs(settings.routing.thinkPrimary, geminiThinkRef);
 
   const codeModels =
     settings.providerMode === "web-only"
-      ? (geminiRef ? [geminiRef] : [])
+      ? webCodeChain
       : settings.providerMode === "aistudio-only"
         ? (aiRef ? [aiRef] : [])
-        : orderRefs(settings.routing.codePrimary);
+        : orderRefs(settings.routing.codePrimary, geminiCodeRef);
 
   const targets = thinkModels.length > 0 ? thinkModels : codeModels;
 
@@ -841,16 +863,19 @@ let statusCache: { data: Record<string, unknown>; expiresAt: number } | null = n
 let statusInFlight: Promise<Record<string, unknown>> | null = null;
 
 async function buildStatusPayload(): Promise<Record<string, unknown>> {
+  const settings = loadBrainSettings(WORKSPACE_ROOT);
+  const enabledProviders = resolveEnabledProviders(settings);
+
   const [omniOnline, aiOnline, gemOnline] = await Promise.all([
     isPortListening(OMNIROUTE_PORT),
-    isPortListening(AISTUDIO_PORT),
-    isPortListening(GEMINI_WEB_PORT),
+    enabledProviders.aistudio ? isPortListening(AISTUDIO_PORT) : Promise.resolve(false),
+    enabledProviders.geminiWeb ? isPortListening(GEMINI_WEB_PORT) : Promise.resolve(false),
   ]);
 
-  const aistudioEnv = parseEnvFile(AISTUDIO_ENV);
+  const aistudioEnv = enabledProviders.aistudio ? parseEnvFile(AISTUDIO_ENV) : {};
 
   const [aiModelsRes, gemBundleRes, omniTelRes] = await Promise.allSettled([
-    aiOnline
+    enabledProviders.aistudio && aiOnline
       ? fetchModels(`http://127.0.0.1:${AISTUDIO_PORT}/v1/models`, getAistudioClientKey())
       : Promise.resolve([] as string[]),
     (async () => {
@@ -967,14 +992,12 @@ async function buildStatusPayload(): Promise<Record<string, unknown>> {
   ]);
 
   const aiModels = aiModelsRes.status === "fulfilled" ? aiModelsRes.value : [];
-  const aiAuth = hasAistudioAuth();
+  const aiAuth = enabledProviders.aistudio ? hasAistudioAuth() : false;
   const gemBundle =
     gemBundleRes.status === "fulfilled"
       ? gemBundleRes.value
       : { models: [] as string[], cookieCount: 0, telemetry: "Telemetry unavailable" as unknown };
   const rawOmni = omniTelRes.status === "fulfilled" ? omniTelRes.value : "Telemetry unavailable";
-  const settings = loadBrainSettings(WORKSPACE_ROOT);
-  const enabledProviders = resolveEnabledProviders(settings);
   const routingState = computeComboRoutingState(
     {
       aistudioReady: enabledProviders.aistudio && aiOnline && aiAuth && aiModels.length > 0,

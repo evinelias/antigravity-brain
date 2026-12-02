@@ -12,6 +12,7 @@ interface CliOptions {
   noStart: boolean;
   latest: boolean;
   allowUnverified: boolean;
+  withAistudio: boolean;
 }
 
 function parseArgs(argv: string[]): CliOptions {
@@ -19,6 +20,7 @@ function parseArgs(argv: string[]): CliOptions {
   let noStart = false;
   let latest = false;
   let allowUnverified = false;
+  let withAistudio = false;
 
   for (const arg of argv) {
     if (arg === "--dry-run" || arg === "-DryRun") {
@@ -29,13 +31,15 @@ function parseArgs(argv: string[]): CliOptions {
       latest = true;
     } else if (arg === "--allow-unverified") {
       allowUnverified = true;
+    } else if (arg === "--with-aistudio") {
+      withAistudio = true;
     } else if (arg === "--help" || arg === "-h") {
-      console.log("Usage: bun run scripts/setup.ts [--dry-run] [--no-start] [--latest] [--allow-unverified]");
+      console.log("Usage: bun run scripts/setup.ts [--dry-run] [--no-start] [--latest] [--allow-unverified] [--with-aistudio]");
       process.exit(0);
     }
   }
 
-  return { dryRun, noStart, latest, allowUnverified };
+  return { dryRun, noStart, latest, allowUnverified, withAistudio };
 }
 
 function logStep(step: string, message: string): void {
@@ -316,6 +320,8 @@ async function ensureProviderBinaries(repoRoot: string, tmpDir: string, options:
   const aiStudioCandidate = resolveProviderBinary(repoRoot, "aistudio2api", "aistudio2api");
   if (fs.existsSync(aiStudioCandidate)) {
     logStep("providers", `aistudio2api found at ${aiStudioCandidate}`);
+  } else if (!options.withAistudio) {
+    logStep("providers", "Skipping optional aistudio2api download (default mode: web-only; pass --with-aistudio to install).");
   } else if (options.dryRun) {
     logStep(
       "dry-run",

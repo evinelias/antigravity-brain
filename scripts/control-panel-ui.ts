@@ -523,11 +523,11 @@ export function renderControlPanelHtml(): string {
           <div class="field">
             <label for="setProviderMode">Active Provider Mode</label>
             <select id="setProviderMode" onchange="syncSettingsFormState()">
-              <option value="dual">Dual (Gemini Web + AI Studio)</option>
-              <option value="web-only">Web Only (Gemini Web for both)</option>
-              <option value="aistudio-only">AI Studio Only (AI Studio for both)</option>
+              <option value="web-only">Web Only (Recommended — Gemini Web for both)</option>
+              <option value="dual">Dual (Gemini Web + Optional AI Studio)</option>
+              <option value="aistudio-only">AI Studio Only (Optional)</option>
             </select>
-            <small id="setModeHint">Use Gemini Web and AI Studio simultaneously with automatic fallback.</small>
+            <small id="setModeHint">Uses Gemini Web (8083) only for both brain-think and brain-code.</small>
           </div>
           <div class="field">
             <label for="setThinkPrimary">brain-think Primary (Dual Mode)</label>
@@ -544,11 +544,15 @@ export function renderControlPanelHtml(): string {
             </select>
           </div>
           <div class="field">
-            <label for="setWebModel">Gemini Web Model ID</label>
-            <input id="setWebModel" type="text" placeholder="gemini-4-neon-thinking" />
+            <label for="setWebThinkModel">Web Think Model ID (brain-think)</label>
+            <input id="setWebThinkModel" type="text" placeholder="gemini-4-neon-thinking" />
           </div>
           <div class="field">
-            <label for="setAiModel">AI Studio Model ID</label>
+            <label for="setWebCodeModel">Web Code Model ID (brain-code)</label>
+            <input id="setWebCodeModel" type="text" placeholder="gemini-4-hydrogen" />
+          </div>
+          <div class="field">
+            <label for="setAiModel">AI Studio Model ID (Optional)</label>
             <input id="setAiModel" type="text" placeholder="gemini-4-hydrogen" />
           </div>
         </div>
@@ -724,10 +728,11 @@ export function renderControlPanelHtml(): string {
   var DEFAULT_SETTINGS = ${defaultSettingsJson};
 
   window.syncSettingsFormState = function () {
-    var mode = el('setProviderMode') ? el('setProviderMode').value : 'dual';
+    var mode = el('setProviderMode') ? el('setProviderMode').value : 'web-only';
     var isDual = mode === 'dual';
     if (el('setThinkPrimary')) el('setThinkPrimary').disabled = !isDual;
     if (el('setCodePrimary')) el('setCodePrimary').disabled = !isDual;
+    if (el('setAiModel')) el('setAiModel').disabled = mode === 'web-only';
     if (el('setModeHint')) {
       el('setModeHint').textContent = mode === 'web-only'
         ? 'Uses Gemini Web (8083) only for both brain-think and brain-code.'
@@ -752,10 +757,11 @@ export function renderControlPanelHtml(): string {
     var r = s.routing || {};
     var ex = s.execution || {};
     var wf = s.workflow || {};
-    if (el('setProviderMode')) el('setProviderMode').value = s.providerMode || 'dual';
+    if (el('setProviderMode')) el('setProviderMode').value = s.providerMode || 'web-only';
     if (el('setThinkPrimary')) el('setThinkPrimary').value = r.thinkPrimary || 'gemini-web';
     if (el('setCodePrimary')) el('setCodePrimary').value = r.codePrimary || 'aistudio';
-    if (el('setWebModel')) el('setWebModel').value = r.webModel || 'gemini-4-neon-thinking';
+    if (el('setWebThinkModel')) el('setWebThinkModel').value = r.webThinkModel || r.webModel || 'gemini-4-neon-thinking';
+    if (el('setWebCodeModel')) el('setWebCodeModel').value = r.webCodeModel || 'gemini-4-hydrogen';
     if (el('setAiModel')) el('setAiModel').value = r.aistudioModel || 'gemini-4-hydrogen';
 
     var repairUnlim = ex.maxRepairAttempts === 'unlimited';
@@ -809,7 +815,9 @@ export function renderControlPanelHtml(): string {
         routing: {
           thinkPrimary: el('setThinkPrimary').value,
           codePrimary: el('setCodePrimary').value,
-          webModel: el('setWebModel').value.trim(),
+          webModel: el('setWebThinkModel').value.trim(),
+          webThinkModel: el('setWebThinkModel').value.trim(),
+          webCodeModel: el('setWebCodeModel').value.trim(),
           aistudioModel: el('setAiModel').value.trim(),
         },
         execution: {

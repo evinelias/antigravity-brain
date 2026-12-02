@@ -12,6 +12,7 @@ import {
   resolveEffectiveProtocol,
   resolveSafeTargetPath,
   resolveSafeWorkspaceReadPath,
+  shouldFallbackAutoNativeToLegacy,
   stageAndCommitChanges,
 } from "../brain-mcp.ts";
 import {
@@ -596,5 +597,43 @@ describe("Phase 29: Brain 2.0 runner integration & structuredContent parity", ()
     const parsed = parseApplyResult({ content: [], structuredContent: native });
     expect(parsed.protocolUsed).toBe("native");
     expect(parsed.toolSteps).toBe(3);
+  });
+
+  test("Phase 31: shouldFallbackAutoNativeToLegacy falls back for auto on 504/timeout/zero-tools and fails closed for explicit native", () => {
+    expect(
+      shouldFallbackAutoNativeToLegacy({
+        requestedProtocol: "auto",
+        effectiveProtocol: "native",
+        error: new Error("HTTP 504 Gateway Timeout: FIRST_EVENT_TIMEOUT"),
+        appliedCount: 0,
+      }).fallback
+    ).toBe(true);
+
+    expect(
+      shouldFallbackAutoNativeToLegacy({
+        requestedProtocol: "auto",
+        effectiveProtocol: "native",
+        toolCallsUsed: 0,
+        appliedCount: 0,
+      }).fallback
+    ).toBe(true);
+
+    expect(
+      shouldFallbackAutoNativeToLegacy({
+        requestedProtocol: "native",
+        effectiveProtocol: "native",
+        error: new Error("HTTP 504 Gateway Timeout"),
+        appliedCount: 0,
+      }).fallback
+    ).toBe(false);
+
+    expect(
+      shouldFallbackAutoNativeToLegacy({
+        requestedProtocol: "auto",
+        effectiveProtocol: "native",
+        error: new Error("HTTP 504 Gateway Timeout"),
+        appliedCount: 1,
+      }).fallback
+    ).toBe(false);
   });
 });

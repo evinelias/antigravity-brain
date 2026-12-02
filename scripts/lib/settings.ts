@@ -13,6 +13,8 @@ export interface BrainSettings {
     thinkPrimary: ProviderTargetId;
     codePrimary: ProviderTargetId;
     webModel: string;
+    webThinkModel: string;
+    webCodeModel: string;
     aistudioModel: string;
   };
   execution: {
@@ -58,11 +60,13 @@ export const DEFAULT_VERIFICATION_PROFILES: Record<string, string[]> = {
 };
 
 export const DEFAULT_BRAIN_SETTINGS: BrainSettings = {
-  providerMode: "dual",
+  providerMode: "web-only",
   routing: {
     thinkPrimary: "gemini-web",
     codePrimary: "aistudio",
     webModel: "gemini-4-neon-thinking",
+    webThinkModel: "gemini-4-neon-thinking",
+    webCodeModel: "gemini-4-hydrogen",
     aistudioModel: "gemini-4-hydrogen",
   },
   execution: {
@@ -208,12 +212,24 @@ export function normalizeBrainSettings(input: unknown): BrainSettings {
     : [...DEFAULT_BRAIN_SETTINGS.security.allowedWorkspaces];
   const verificationProfiles = sanitizeVerificationProfiles(rawSecurity.verificationProfiles);
 
+  const normalizedWebModel = normalizeModelName(rawRouting.webModel, DEFAULT_BRAIN_SETTINGS.routing.webModel);
+  const normalizedWebThinkModel = normalizeModelName(
+    rawRouting.webThinkModel,
+    rawRouting.webModel !== undefined ? normalizedWebModel : DEFAULT_BRAIN_SETTINGS.routing.webThinkModel
+  );
+  const normalizedWebCodeModel = normalizeModelName(
+    rawRouting.webCodeModel,
+    DEFAULT_BRAIN_SETTINGS.routing.webCodeModel
+  );
+
   return {
     providerMode: normalizeProviderMode(raw.providerMode),
     routing: {
       thinkPrimary: normalizeTargetId(rawRouting.thinkPrimary, DEFAULT_BRAIN_SETTINGS.routing.thinkPrimary),
       codePrimary: normalizeTargetId(rawRouting.codePrimary, DEFAULT_BRAIN_SETTINGS.routing.codePrimary),
-      webModel: normalizeModelName(rawRouting.webModel, DEFAULT_BRAIN_SETTINGS.routing.webModel),
+      webModel: normalizedWebThinkModel,
+      webThinkModel: normalizedWebThinkModel,
+      webCodeModel: normalizedWebCodeModel,
       aistudioModel: normalizeModelName(rawRouting.aistudioModel, DEFAULT_BRAIN_SETTINGS.routing.aistudioModel),
     },
     execution: {
@@ -353,12 +369,15 @@ export function resolveComboTargets(settings: BrainSettings): {
   "brain-code": string[];
   "brain-combo": string[];
 } {
-  const { webModel, aistudioModel, thinkPrimary, codePrimary } = settings.routing;
+  const { webModel, webThinkModel, webCodeModel, aistudioModel, thinkPrimary, codePrimary } = settings.routing;
+  const thinkWeb = webThinkModel || webModel;
+  const codeWeb = webCodeModel || thinkWeb;
   if (settings.providerMode === "web-only") {
+    const webCodeChain = codeWeb === thinkWeb ? [codeWeb] : [codeWeb, thinkWeb];
     return {
-      "brain-think": [webModel],
-      "brain-code": [webModel],
-      "brain-combo": [webModel],
+      "brain-think": [thinkWeb],
+      "brain-code": webCodeChain,
+      "brain-combo": [thinkWeb],
     };
   }
   if (settings.providerMode === "aistudio-only") {
@@ -368,8 +387,8 @@ export function resolveComboTargets(settings: BrainSettings): {
       "brain-combo": [aistudioModel],
     };
   }
-  const thinkOrder = thinkPrimary === "aistudio" ? [aistudioModel, webModel] : [webModel, aistudioModel];
-  const codeOrder = codePrimary === "gemini-web" ? [webModel, aistudioModel] : [aistudioModel, webModel];
+  const thinkOrder = thinkPrimary === "aistudio" ? [aistudioModel, thinkWeb] : [thinkWeb, aistudioModel];
+  const codeOrder = codePrimary === "gemini-web" ? [codeWeb, aistudioModel] : [aistudioModel, codeWeb];
   return {
     "brain-think": thinkOrder,
     "brain-code": codeOrder,

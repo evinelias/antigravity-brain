@@ -328,7 +328,7 @@ describe("centralized settings & provider modes", () => {
     expect(resolveEnabledProviders(webOnly)).toEqual({ geminiWeb: true, aistudio: false });
     expect(resolveComboTargets(webOnly)).toEqual({
       "brain-think": ["gemini-4-neon-thinking"],
-      "brain-code": ["gemini-4-neon-thinking"],
+      "brain-code": ["gemini-4-hydrogen", "gemini-4-neon-thinking"],
       "brain-combo": ["gemini-4-neon-thinking"],
     });
 
@@ -347,7 +347,7 @@ describe("centralized settings & provider modes", () => {
     expect(resolveEnabledProviders(swappedDual)).toEqual({ geminiWeb: true, aistudio: true });
     expect(resolveComboTargets(swappedDual)).toEqual({
       "brain-think": ["gemini-4-hydrogen", "gemini-4-neon-thinking"],
-      "brain-code": ["gemini-4-neon-thinking", "gemini-4-hydrogen"],
+      "brain-code": ["gemini-4-hydrogen", "gemini-4-hydrogen"],
       "brain-combo": ["gemini-4-hydrogen", "gemini-4-neon-thinking"],
     });
   });
