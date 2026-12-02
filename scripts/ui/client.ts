@@ -278,16 +278,43 @@ export function renderUiClientScript(defaultSettingsJson: string): string {
     } catch (e) { toast('Failed to copy ' + label, true); }
   };
 
+  var chatgptPollTimer = null;
+  function startChatgptConnectPoll() {
+    if (chatgptPollTimer) clearInterval(chatgptPollTimer);
+    var attempts = 0;
+    chatgptPollTimer = setInterval(async function () {
+      attempts++;
+      if (attempts > 48) {
+        clearInterval(chatgptPollTimer);
+        chatgptPollTimer = null;
+        return;
+      }
+      await window.refreshStatus(true);
+      var chip = el('chipRevAuth');
+      if (chip && chip.textContent && chip.textContent.indexOf('Connected') !== -1 && chip.textContent.indexOf('Not Connected') === -1) {
+        clearInterval(chatgptPollTimer);
+        chatgptPollTimer = null;
+        toast('ChatGPT connected & brain-review synced!');
+      }
+    }, 2500);
+  }
+
   window.postAction = async function (url, label, targetBox) {
     if (url.indexOf('gemini-web/open') !== -1) gwLoginOpened = true;
+    var isChatgptOpen = url.indexOf('chatgpt/open') !== -1;
     var box = targetBox ? el(targetBox) : null;
     if (box) box.textContent = label + '...';
     try {
       var r = await req(url, 'POST', {});
       var msg = (r.data && (r.data.message || r.data.error || r.data.output)) || r.text || ('HTTP ' + r.status);
       if (box) box.textContent = typeof msg === 'string' ? msg : JSON.stringify(msg, null, 2);
-      toast(label + (r.ok ? ' succeeded' : ' failed'), !r.ok);
-      setTimeout(function () { window.refreshStatus(true); }, 600);
+      if (isChatgptOpen && r.ok) {
+        toast('ChatGPT OAuth opened — complete sign-in in the browser window');
+        startChatgptConnectPoll();
+      } else {
+        toast(label + (r.ok ? ' succeeded' : ' failed'), !r.ok);
+        setTimeout(function () { window.refreshStatus(true); }, 600);
+      }
     } catch (e) {
       if (box) box.textContent = label + ' error: ' + (e && e.message ? e.message : e);
       toast(label + ' error', true);
