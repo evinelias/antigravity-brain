@@ -22,6 +22,7 @@ export interface BrainSettings {
   };
   workflow: {
     autoPushOnPhaseComplete: boolean;
+    maxRepairDurationSec: number;
   };
   security: {
     allowedWorkspaces: string[];
@@ -56,6 +57,7 @@ export const DEFAULT_BRAIN_SETTINGS: BrainSettings = {
   },
   workflow: {
     autoPushOnPhaseComplete: true,
+    maxRepairDurationSec: 600,
   },
   security: {
     allowedWorkspaces: [],
@@ -183,6 +185,12 @@ export function normalizeBrainSettings(input: unknown): BrainSettings {
         typeof rawWorkflow.autoPushOnPhaseComplete === "boolean"
           ? rawWorkflow.autoPushOnPhaseComplete
           : DEFAULT_BRAIN_SETTINGS.workflow.autoPushOnPhaseComplete,
+      maxRepairDurationSec: clampInt(
+        rawWorkflow.maxRepairDurationSec,
+        30,
+        3600,
+        DEFAULT_BRAIN_SETTINGS.workflow.maxRepairDurationSec
+      ),
     },
     security: {
       allowedWorkspaces,

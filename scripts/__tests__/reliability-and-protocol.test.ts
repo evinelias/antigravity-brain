@@ -1,7 +1,13 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
-import { createSseDeltaParser, parseSseStream } from "../brain-mcp.ts";
+import {
+  buildApplyStructuredContent,
+  createSseDeltaParser,
+  isRepairTimeBudgetExceeded,
+  parseSseStream,
+  runVerifyCommandAsync,
+} from "../brain-mcp.ts";
 import {
   parseApplyResult,
   parseArgs as parseRunnerArgs,
@@ -158,5 +164,62 @@ describe("Phase 27 (C.11): allowedWorkspaces settings & Control Panel UI", () =>
     for (const m of scriptMatches) {
       expect(() => new Function(m[1])).not.toThrow();
     }
+  });
+});
+
+describe("Phase 44: async verifyCmd & cumulative repair time budget", () => {
+  test("runVerifyCommandAsync runs non-blocking, captures output, handles non-zero exit, and enforces timeout", async () => {
+    const ws = makeTempDir("async-verify");
+
+    const passRes = await runVerifyCommandAsync("bun -e \"console.log('verify-ok')\"", ws);
+    expect(passRes.ok).toBe(true);
+    expect(passRes.exitCode).toBe(0);
+    expect(passRes.timedOut).toBe(false);
+    expect(passRes.stdout).toContain("verify-ok");
+
+    const failRes = await runVerifyCommandAsync("bun -e \"console.error('verify-bad'); process.exit(2)\"", ws);
+    expect(failRes.ok).toBe(false);
+    expect(failRes.exitCode).toBe(2);
+    expect(failRes.timedOut).toBe(false);
+    expect(failRes.output).toContain("verify-bad");
+
+    let ticks = 0;
+    const timer = setInterval(() => {
+      ticks += 1;
+    }, 15);
+    try {
+      const nonBlocking = await runVerifyCommandAsync("bun -e \"setTimeout(() => {}, 120)\"", ws);
+      expect(nonBlocking.ok).toBe(true);
+      expect(ticks).toBeGreaterThanOrEqual(2);
+    } finally {
+      clearInterval(timer);
+    }
+
+    const timeoutRes = await runVerifyCommandAsync("bun -e \"setTimeout(() => {}, 5000)\"", ws, {
+      timeoutMs: 120,
+    });
+    expect(timeoutRes.ok).toBe(false);
+    expect(timeoutRes.timedOut).toBe(true);
+    expect(timeoutRes.output).toContain("timed out");
+  });
+
+  test("isRepairTimeBudgetExceeded checks boundaries and buildApplyStructuredContent preserves repair_time_budget_exhausted", () => {
+    expect(isRepairTimeBudgetExceeded(1000, 1999, 1000)).toBe(false);
+    expect(isRepairTimeBudgetExceeded(1000, 2000, 1000)).toBe(true);
+    expect(isRepairTimeBudgetExceeded(1000, 2500, 1000)).toBe(true);
+    expect(isRepairTimeBudgetExceeded(1000, 2500, 0)).toBe(false);
+
+    const sc = buildApplyStructuredContent({
+      parsedStatus: "NEED_HUMAN",
+      shouldStop: true,
+      stopReason: "repair_time_budget_exhausted",
+      appliedFiles: ["a.ts"],
+      rejectedPaths: [],
+      verifyStatus: "FAIL",
+      repairAttempts: 3,
+    });
+    expect(sc.shouldStop).toBe(true);
+    expect(sc.stopReason).toBe("repair_time_budget_exhausted");
+    expect(sc.repairAttempts).toBe(3);
   });
 });

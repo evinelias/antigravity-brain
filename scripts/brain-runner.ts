@@ -381,7 +381,19 @@ function checkRunnerReviewGate(workspace: string, requireReview: boolean) {
     return evaluateUnanimousDoneGate("DONE", null, { requireReview: false });
   }
   const reviewPath = path.join(workspace, ".orchestrator", "REVIEW.md");
-  const reviewContent = fs.existsSync(reviewPath) ? fs.readFileSync(reviewPath, "utf8") : "";
+  let reviewContent = "";
+  if (fs.existsSync(reviewPath)) {
+    try {
+      reviewContent = fs.readFileSync(reviewPath, "utf8");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        effectiveStatus: "CONTINUE" as const,
+        doneBlockedByReview: true,
+        reason: `Failed to read .orchestrator/REVIEW.md: ${msg}`,
+      };
+    }
+  }
   const reviewMeta = reviewContent ? parseReviewMetadata(reviewContent) : null;
   const reviewSummary = reviewContent
     ? {
@@ -452,7 +464,20 @@ export async function ensureHeadReviewBeforeDone(
   }
 
   const reviewPath = path.join(workspace, ".orchestrator", "REVIEW.md");
-  const existingText = fs.existsSync(reviewPath) ? fs.readFileSync(reviewPath, "utf8") : "";
+  let existingText = "";
+  if (fs.existsSync(reviewPath)) {
+    try {
+      existingText = fs.readFileSync(reviewPath, "utf8");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        allowed: false,
+        reason: `Failed to read .orchestrator/REVIEW.md: ${msg}`,
+        invokedReview: false,
+        reviewBlockedByFindings: false,
+      };
+    }
+  }
   const existingMeta = existingText ? parseReviewMetadata(existingText) : null;
   let headSha = "";
   try {
@@ -596,16 +621,23 @@ export async function runHeadlessLoop(
         });
         if (!reviewCheck.allowed) {
           logFn(`Turn ${turn} [think] DONE blocked by review gate: ${reviewCheck.reason}`);
-          writeRunnerHandout({
-            workspace: cfg.workspace,
+          writeRunnerHandout(cfg.workspace, {
             turn,
-            goal: cfg.goal,
-            appliedFiles: [],
-            rejectedPaths: [],
             verifyCmd: cfg.verifyCmd,
-            verifyStatus: "SKIPPED",
-            parsedStatus: "CONTINUE",
-            summary: `DONE blocked by review gate: ${reviewCheck.reason ?? "review required"}`,
+            applyResult: {
+              appliedFiles: [],
+              rejectedPaths: [],
+              rejectedCount: 0,
+              verifyStatus: "SKIPPED",
+              parsedStatus: "CONTINUE",
+              needHuman: false,
+              shouldStop: false,
+              stopReason: "review_blocked",
+              isError: false,
+              cleanDone: false,
+              haltReason: `DONE blocked by review gate: ${reviewCheck.reason ?? "review required"}`,
+              rawText: `DONE blocked by review gate: ${reviewCheck.reason ?? "review required"}`,
+            },
           });
           persistFn({
             status: "running",
@@ -697,16 +729,17 @@ export async function runHeadlessLoop(
         });
         if (!reviewCheck.allowed) {
           logFn(`Turn ${turn} [apply] DONE blocked by review gate: ${reviewCheck.reason}`);
-          writeRunnerHandout({
-            workspace: cfg.workspace,
+          writeRunnerHandout(cfg.workspace, {
             turn,
-            goal: cfg.goal,
-            appliedFiles: applyParsed.appliedFiles,
-            rejectedPaths: applyParsed.rejectedPaths,
             verifyCmd: cfg.verifyCmd,
-            verifyStatus: applyParsed.verifyStatus,
-            parsedStatus: "CONTINUE",
-            summary: `DONE blocked by review gate: ${reviewCheck.reason ?? "review required"}`,
+            applyResult: {
+              ...applyParsed,
+              parsedStatus: "CONTINUE",
+              shouldStop: false,
+              stopReason: "review_blocked",
+              cleanDone: false,
+              haltReason: `DONE blocked by review gate: ${reviewCheck.reason ?? "review required"}`,
+            },
           });
           persistFn({
             status: "running",

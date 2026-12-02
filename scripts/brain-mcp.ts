@@ -1,6 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -735,6 +735,124 @@ export interface ApplyStructuredContent {
   verifyStatus: string;
   verifyPassed: boolean;
   repairAttempts: number;
+}
+
+export function isRepairTimeBudgetExceeded(
+  startedAtMs: number,
+  nowMs: number,
+  budgetMs: number
+): boolean {
+  if (!Number.isFinite(budgetMs) || budgetMs <= 0) return false;
+  return nowMs - startedAtMs >= budgetMs;
+}
+
+export interface AsyncVerifyResult {
+  ok: boolean;
+  exitCode: number | null;
+  stdout: string;
+  stderr: string;
+  output: string;
+  timedOut: boolean;
+  error?: string;
+}
+
+export async function runVerifyCommandAsync(
+  verifyCmd: string,
+  cwd: string,
+  opts?: { timeoutMs?: number; maxOutputChars?: number }
+): Promise<AsyncVerifyResult> {
+  let argv: string[];
+  try {
+    argv = parseVerifyCommandArgv(verifyCmd);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return { ok: false, exitCode: null, stdout: "", stderr: msg, output: msg, timedOut: false, error: msg };
+  }
+
+  const exe = Bun.which(argv[0]) ?? argv[0];
+  const timeoutMs = Math.max(50, Math.floor(opts?.timeoutMs ?? 60_000));
+  const maxChars = Math.max(200, Math.floor(opts?.maxOutputChars ?? 8000));
+
+  return await new Promise<AsyncVerifyResult>((resolve) => {
+    let stdout = "";
+    let stderr = "";
+    let timedOut = false;
+    let settled = false;
+    let killTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const appendBounded = (buf: string, chunk: string): string => {
+      const next = buf + chunk;
+      return next.length > maxChars ? next.slice(-maxChars) : next;
+    };
+
+    const child = spawn(exe, argv.slice(1), {
+      cwd,
+      shell: false,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    const timeoutTimer = setTimeout(() => {
+      timedOut = true;
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // Ignore if already exited
+      }
+      killTimer = setTimeout(() => {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // Ignore
+        }
+      }, 1500);
+    }, timeoutMs);
+
+    const cleanup = () => {
+      clearTimeout(timeoutTimer);
+      if (killTimer) clearTimeout(killTimer);
+    };
+
+    child.stdout?.on("data", (d: Buffer | string) => {
+      stdout = appendBounded(stdout, typeof d === "string" ? d : d.toString("utf8"));
+    });
+    child.stderr?.on("data", (d: Buffer | string) => {
+      stderr = appendBounded(stderr, typeof d === "string" ? d : d.toString("utf8"));
+    });
+
+    child.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      const combined = (stderr ? `${stderr}\n${err.message}` : err.message).trim();
+      resolve({
+        ok: false,
+        exitCode: null,
+        stdout,
+        stderr: combined,
+        output: combined,
+        timedOut,
+        error: err.message,
+      });
+    });
+
+    child.on("close", (code) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      const base = (stderr + "\n" + stdout).trim();
+      const output = timedOut
+        ? `${base}\n[verify-timeout] Verification timed out after ${timeoutMs}ms.`.trim()
+        : base;
+      resolve({
+        ok: !timedOut && code === 0,
+        exitCode: code,
+        stdout,
+        stderr,
+        output: output.slice(-maxChars),
+        timedOut,
+      });
+    });
+  });
 }
 
 export function buildApplyStructuredContent(opts: {
@@ -1721,94 +1839,94 @@ server.registerTool(
     let verifyStatus = "SKIPPED";
     let repairAttempts = 0;
     let verifyOutput = "";
+    let repairTimeBudgetExhausted = false;
     if (verifyCmd && verifyCmd.trim().length > 0 && !dryRun && applied.length > 0) {
-      let verifyArgv: string[];
-      try {
-        verifyArgv = parseVerifyCommandArgv(verifyCmd);
-      } catch (err) {
-        verifyStatus = "FAIL";
-        verifyOutput = err instanceof Error ? err.message : String(err);
-        verifyArgv = [];
-      }
+      const configuredMaxRepairs = maxRepairAttempts ?? brainSettings.execution.maxRepairAttempts;
+      const maxRepairs = configuredMaxRepairs === "unlimited" ? Number.POSITIVE_INFINITY : configuredMaxRepairs;
+      const repairStartedAtMs = Date.now();
+      const repairBudgetMs = brainSettings.workflow.maxRepairDurationSec * 1000;
 
-      if (verifyArgv.length > 0) {
-        const verifyExe = Bun.which(verifyArgv[0]) ?? verifyArgv[0];
-        const configuredMaxRepairs = maxRepairAttempts ?? brainSettings.execution.maxRepairAttempts;
-        const maxRepairs = configuredMaxRepairs === "unlimited" ? Number.POSITIVE_INFINITY : configuredMaxRepairs;
-        for (let attempt = 0; attempt <= maxRepairs; attempt++) {
-          const res = spawnSync(verifyExe, verifyArgv.slice(1), {
-            cwd: targetRoot,
-            shell: false,
-            encoding: "utf8",
-            timeout: 60_000,
-          });
-          if (res.status === 0) {
-            verifyStatus = "PASS";
+      for (let attempt = 0; attempt <= maxRepairs; attempt++) {
+        const res = await runVerifyCommandAsync(verifyCmd, targetRoot);
+        if (res.ok) {
+          verifyStatus = "PASS";
+          break;
+        }
+        verifyStatus = "FAIL";
+        verifyOutput = res.output.slice(-1200);
+        if (res.error && attempt === 0) {
+          // Invalid verifyCmd syntax or unspawnable executable
+          try {
+            parseVerifyCommandArgv(verifyCmd);
+          } catch {
             break;
           }
-          verifyStatus = "FAIL";
-          verifyOutput = ((res.stderr || "") + "\n" + (res.stdout || "")).trim().slice(-1200);
-          if (attempt < maxRepairs) {
-            repairAttempts += 1;
-            try {
-              const repairFiles = Array.from(new Set([...applied.map((f) => f.path), ...(targetFiles || [])]));
-              const fileSnapshots: string[] = [];
-              for (const rel of repairFiles) {
-                try {
-                  const safe = resolveSafeTargetPath(targetRoot, rel);
-                  if (existsSync(safe)) {
-                    const text = readFileSync(safe, "utf8").slice(0, 40_000);
-                    fileSnapshots.push(`## CURRENT FILE: ${rel}\n${text}`);
-                  }
-                } catch { /* ignore */ }
-              }
-              const repairPrompt = [
-                `The previous edit failed verification (${verifyCmd}):`,
-                verifyOutput,
-                ...fileSnapshots,
-                "Fix the issue using ===PATCH:=== or ===FILE:=== blocks.",
-              ].join("\n\n");
-
-              const repairStream = await streamOmniRouteCompletion({
-                baseUrl,
-                apiKey: rawKey,
-                model: targetModel,
-                messages: [
-                  { role: "system", content: APPLY_SYSTEM_PROMPT },
-                  { role: "user", content: repairPrompt },
-                ],
-                timeoutMs,
-                heartbeatMs: brainSettings.execution.mcpProgressHeartbeatMs,
-                extra: extra as McpExtraContext,
-              });
-              parsedStatus = parseOrchestratorStatus(repairStream.text);
-              guardrail = evaluateStopGuardrail(parsedStatus, turn, maxTurns);
-              if (parsedStatus === "INVALID_OR_MISSING") {
-                verifyOutput = `${verifyOutput}\n[status-gate] Repair attempt ${repairAttempts} returned INVALID_OR_MISSING; skipping disk writes.`.trim();
-                break;
-              }
-              const rf = parseFileBlocks(repairStream.text);
-              const rp = parsePatchBlocks(repairStream.text);
-              let repairChanges = 0;
-              if (!rf.unclosedPath && !rp.unclosedPath) {
-                const repairBatch = stageAndCommitChanges(targetRoot, rf.blocks, rp.patches, {
-                  allowlist: targetFiles,
-                  timestamp: `${stamp}-r${repairAttempts}`,
-                  turn,
-                });
-                repairChanges = repairBatch.applied.length;
-                if (repairBatch.rejectedPaths.length > 0) {
-                  rejectedPaths.push(...repairBatch.rejectedPaths);
+        }
+        if (attempt < maxRepairs) {
+          if (isRepairTimeBudgetExceeded(repairStartedAtMs, Date.now(), repairBudgetMs)) {
+            repairTimeBudgetExhausted = true;
+            verifyOutput = `${verifyOutput}\n[repair-budget] Cumulative repair time budget (${brainSettings.workflow.maxRepairDurationSec}s) exhausted; stopping repair loop.`.trim();
+            break;
+          }
+          repairAttempts += 1;
+          try {
+            const repairFiles = Array.from(new Set([...applied.map((f) => f.path), ...(targetFiles || [])]));
+            const fileSnapshots: string[] = [];
+            for (const rel of repairFiles) {
+              try {
+                const safe = resolveSafeTargetPath(targetRoot, rel);
+                if (existsSync(safe)) {
+                  const text = readFileSync(safe, "utf8").slice(0, 40_000);
+                  fileSnapshots.push(`## CURRENT FILE: ${rel}\n${text}`);
                 }
-              }
-              if (parsedStatus === "NEED_HUMAN") break;
-              if (shouldTripRepairCircuitBreaker(repairChanges)) {
-                verifyOutput = `${verifyOutput}\n[circuit-breaker] Repair attempt ${repairAttempts} applied 0 changes; stopping repair loop.`.trim();
-                break;
-              }
-            } catch {
+              } catch { /* ignore */ }
+            }
+            const repairPrompt = [
+              `The previous edit failed verification (${verifyCmd}):`,
+              verifyOutput,
+              ...fileSnapshots,
+              "Fix the issue using ===PATCH:=== or ===FILE:=== blocks.",
+            ].join("\n\n");
+
+            const repairStream = await streamOmniRouteCompletion({
+              baseUrl,
+              apiKey: rawKey,
+              model: targetModel,
+              messages: [
+                { role: "system", content: APPLY_SYSTEM_PROMPT },
+                { role: "user", content: repairPrompt },
+              ],
+              timeoutMs,
+              heartbeatMs: brainSettings.execution.mcpProgressHeartbeatMs,
+              extra: extra as McpExtraContext,
+            });
+            parsedStatus = parseOrchestratorStatus(repairStream.text);
+            guardrail = evaluateStopGuardrail(parsedStatus, turn, maxTurns);
+            if (parsedStatus === "INVALID_OR_MISSING") {
+              verifyOutput = `${verifyOutput}\n[status-gate] Repair attempt ${repairAttempts} returned INVALID_OR_MISSING; skipping disk writes.`.trim();
               break;
             }
+            const rf = parseFileBlocks(repairStream.text);
+            const rp = parsePatchBlocks(repairStream.text);
+            let repairChanges = 0;
+            if (!rf.unclosedPath && !rp.unclosedPath) {
+              const repairBatch = stageAndCommitChanges(targetRoot, rf.blocks, rp.patches, {
+                allowlist: targetFiles,
+                timestamp: `${stamp}-r${repairAttempts}`,
+                turn,
+              });
+              repairChanges = repairBatch.applied.length;
+              if (repairBatch.rejectedPaths.length > 0) {
+                rejectedPaths.push(...repairBatch.rejectedPaths);
+              }
+            }
+            if (parsedStatus === "NEED_HUMAN") break;
+            if (shouldTripRepairCircuitBreaker(repairChanges)) {
+              verifyOutput = `${verifyOutput}\n[circuit-breaker] Repair attempt ${repairAttempts} applied 0 changes; stopping repair loop.`.trim();
+              break;
+            }
+          } catch {
+            break;
           }
         }
       }
@@ -1818,7 +1936,7 @@ server.registerTool(
           ...guardrail,
           parsedStatus: "NEED_HUMAN",
           shouldStop: true,
-          stopReason: "status_need_human",
+          stopReason: repairTimeBudgetExhausted ? "repair_time_budget_exhausted" : "status_need_human",
         };
       }
     }

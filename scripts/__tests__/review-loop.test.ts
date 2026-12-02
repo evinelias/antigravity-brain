@@ -3,7 +3,12 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { buildConsultBrainSystemPrompt, buildConsultBrainUserPrompt, resolveReviewRequestModel } from "../brain-mcp.ts";
-import { ensureHeadReviewBeforeDone, type McpClientLike } from "../brain-runner.ts";
+import {
+  ensureHeadReviewBeforeDone,
+  parseArgs as parseRunnerArgs,
+  runHeadlessLoop,
+  type McpClientLike,
+} from "../brain-runner.ts";
 import { computeSettingsRestartRequired, selectReviewComboTargets } from "../control-panel.ts";
 import { renderControlPanelHtml } from "../control-panel-ui.ts";
 import {
@@ -692,5 +697,50 @@ describe("Phase 43: review.reviewerModel resolution & headless ensureHeadReviewB
     expect(blockedErr.allowed).toBe(false);
     expect(blockedErr.invokedReview).toBe(true);
     expect(blockedErr.reason).toContain("network down");
+
+    // 6. Phase 44 P1 fix: unreadable REVIEW.md (directory in place of file) fails closed without throwing
+    fs.mkdirSync(path.join(repoDir, ".orchestrator", "REVIEW.md"), { recursive: true });
+    const blockedUnreadable = await ensureHeadReviewBeforeDone(repoDir, noopClient, schemaMap, { requireReview: true });
+    expect(blockedUnreadable.allowed).toBe(false);
+    expect(blockedUnreadable.reason).toContain("Failed to read .orchestrator/REVIEW.md");
+    fs.rmSync(path.join(repoDir, ".orchestrator", "REVIEW.md"), { recursive: true, force: true });
+
+    // 7. Phase 44 P2 fix: runHeadlessLoop intercepts DONE when review blocks, and exits 0 when review approves
+    let consultCalls = 0;
+    const states: Array<{ status?: string; phase?: string }> = [];
+    const loopClient: McpClientLike = {
+      callTool: async ({ name }) => {
+        if (name === "consult_brain") {
+          consultCalls += 1;
+          if (consultCalls === 2 && fs.existsSync(path.join(repoDir, ".orchestrator", "REVIEW.md"))) {
+            fs.unlinkSync(path.join(repoDir, ".orchestrator", "REVIEW.md"));
+          }
+          return {
+            content: [{ type: "text", text: "ORCHESTRATOR_STATUS: DONE\nShouldStop: true\nStopReason: status_done" }],
+          };
+        }
+        if (name === "review_commit") {
+          // Turn 1 returns CHANGES_RECOMMENDED, Turn 2 returns APPROVE
+          const verdict = consultCalls === 1 ? "CHANGES_RECOMMENDED\n## Findings\n### [P1]\n- Need fix" : "APPROVE";
+          fs.writeFileSync(
+            path.join(repoDir, ".orchestrator", "REVIEW.md"),
+            `Commit: ${headSha}\nReviewComplete: true\nReviewedFiles: 1/1\nTruncated: false\nVerdict: ${verdict}\n`,
+            "utf8"
+          );
+          return { content: [] };
+        }
+        return { content: [] };
+      },
+    };
+    const cfg = parseRunnerArgs(["--workspace", repoDir, "--max-turns", "3"]);
+    const exitCode = await runHeadlessLoop(cfg, loopClient, schemaMap, {
+      requireReview: true,
+      log: () => {},
+      persistState: (p) => states.push({ status: p.status, phase: p.phase }),
+    });
+    expect(exitCode).toBe(0);
+    expect(consultCalls).toBe(2);
+    expect(states.some((s) => s.phase === "review-blocked" && s.status === "running")).toBe(true);
+    expect(states[states.length - 1]).toEqual({ status: "done", phase: "halted" });
   });
 });

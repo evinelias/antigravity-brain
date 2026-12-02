@@ -97,7 +97,14 @@ describe("web-only routing, restart detection, and circuit breaker", () => {
         verificationProfiles: { tests: ["bun", "test"] },
       },
     });
-    expect(loaded.workflow).toEqual({ autoPushOnPhaseComplete: false });
+    expect(loaded.workflow).toEqual({ autoPushOnPhaseComplete: false, maxRepairDurationSec: 600 });
     expect(loaded.security).toEqual({ allowedWorkspaces: ["C:/repo"] });
+  });
+
+  test("Phase 44: workflow.maxRepairDurationSec default, persistence, and clamping", () => {
+    expect(DEFAULT_BRAIN_SETTINGS.workflow.maxRepairDurationSec).toBe(600);
+    expect(normalizeBrainSettings({ workflow: { maxRepairDurationSec: 5 } }).workflow.maxRepairDurationSec).toBe(30);
+    expect(normalizeBrainSettings({ workflow: { maxRepairDurationSec: 99999 } }).workflow.maxRepairDurationSec).toBe(3600);
+    expect(normalizeBrainSettings({ workflow: { maxRepairDurationSec: 180 } }).workflow.maxRepairDurationSec).toBe(180);
   });
 });
