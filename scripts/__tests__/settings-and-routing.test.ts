@@ -44,57 +44,37 @@ describe("settings persistence, validation, and reset", () => {
   test("sanitizes invalid providerMode, out-of-range timeouts, and invalid limit strings", () => {
     const sanitized = normalizeBrainSettings({
       providerMode: "bogus-mode",
-      routing: { thinkPrimary: "invalid", webModel: "   ", aistudioModel: "custom-model" },
+      routing: { thinkPrimary: "invalid", webModel: "   ", webCodeModel: "gemini-4-hydrogen" },
       execution: {
         maxRepairAttempts: -3,
         runnerMaxTurns: 0,
         requestTimeoutSec: 5,
-        aistudioFirstEventTimeoutSec: 9999,
         mcpProgressHeartbeatMs: 999999,
       },
     });
     expect(sanitized.providerMode).toBe("web-only");
     expect(sanitized.routing.thinkPrimary).toBe("gemini-web");
     expect(sanitized.routing.webModel).toBe(DEFAULT_BRAIN_SETTINGS.routing.webModel);
-    expect(sanitized.routing.aistudioModel).toBe("custom-model");
+    expect(sanitized.routing.webCodeModel).toBe("gemini-4-hydrogen");
     expect(sanitized.execution.maxRepairAttempts).toBe(DEFAULT_BRAIN_SETTINGS.execution.maxRepairAttempts);
     expect(sanitized.execution.runnerMaxTurns).toBe(DEFAULT_BRAIN_SETTINGS.execution.runnerMaxTurns);
     expect(sanitized.execution.requestTimeoutSec).toBe(30);
-    expect(sanitized.execution.aistudioFirstEventTimeoutSec).toBe(180);
     expect(sanitized.execution.mcpProgressHeartbeatMs).toBe(30000);
   });
 });
 
-describe("provider-mode routing, restart detection, and circuit breaker", () => {
-  test("computes enabledProviders and combo targets across all three modes", () => {
-    for (const mode of ["dual", "web-only", "aistudio-only"] as const) {
-      const s = normalizeBrainSettings({ providerMode: mode });
-      const ep = resolveEnabledProviders(s);
-      const combos = resolveComboTargets(s);
-      if (mode === "dual") {
-        expect(ep).toEqual({ geminiWeb: true, aistudio: true });
-        expect(combos["brain-think"]).toHaveLength(2);
-        expect(combos["brain-code"]).toHaveLength(2);
-      } else if (mode === "web-only") {
-        expect(ep).toEqual({ geminiWeb: true, aistudio: false });
-        expect(combos["brain-think"]).toEqual([s.routing.webThinkModel]);
-        expect(combos["brain-code"]).toEqual([s.routing.webCodeModel, s.routing.webThinkModel]);
-      } else {
-        expect(ep).toEqual({ geminiWeb: false, aistudio: true });
-        expect(combos["brain-think"]).toEqual([s.routing.aistudioModel]);
-        expect(combos["brain-code"]).toEqual([s.routing.aistudioModel]);
-      }
-    }
+describe("web-only routing, restart detection, and circuit breaker", () => {
+  test("computes enabledProviders and combo targets in web-only mode", () => {
+    const s = normalizeBrainSettings({ providerMode: "web-only" });
+    const ep = resolveEnabledProviders(s);
+    const combos = resolveComboTargets(s);
+    expect(ep).toEqual({ geminiWeb: true });
+    expect(combos["brain-think"]).toEqual([s.routing.webThinkModel]);
+    expect(combos["brain-code"]).toEqual([s.routing.webCodeModel, s.routing.webThinkModel]);
   });
 
-  test("computeSettingsRestartRequired only flags aistudio2api when FIRST_EVENT_TIMEOUT changes while online", () => {
-    const prev = normalizeBrainSettings({});
-    const sameTimeout = normalizeBrainSettings({ providerMode: "web-only", execution: { maxRepairAttempts: "unlimited" } });
-    expect(computeSettingsRestartRequired(prev, sameTimeout, true)).toEqual([]);
-
-    const changedTimeout = normalizeBrainSettings({ execution: { aistudioFirstEventTimeoutSec: 30 } });
-    expect(computeSettingsRestartRequired(prev, changedTimeout, false)).toEqual([]);
-    expect(computeSettingsRestartRequired(prev, changedTimeout, true)).toEqual(["aistudio2api"]);
+  test("computeSettingsRestartRequired returns empty list in web-only mode", () => {
+    expect(computeSettingsRestartRequired()).toEqual([]);
   });
 
   test("shouldTripRepairCircuitBreaker halts unlimited repair loops on zero applied changes", () => {

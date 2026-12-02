@@ -552,7 +552,6 @@ export function applyPatchBlocks(
 const READ_BLOCKED_PREFIXES = [
   ".git",
   ".omniroute-data",
-  ".aistudio2api-data",
   ".gemini-web2api-data",
 ];
 
@@ -560,7 +559,6 @@ const PROTECTED_PREFIXES = [
   ".git",
   ".orchestrator",
   ".omniroute-data",
-  ".aistudio2api-data",
   ".gemini-web2api-data",
 ];
 
@@ -721,7 +719,7 @@ export function buildApplyStructuredContent(opts: {
 
 export function resolveEffectiveProtocol(
   requested: "legacy" | "auto" | "native" | undefined,
-  providerMode: "dual" | "web-only" | "aistudio-only",
+  providerMode: "web-only",
   configuredMode: "legacy" | "auto" | "native"
 ): "legacy" | "auto" | "native" {
   const mode = requested ?? configuredMode;

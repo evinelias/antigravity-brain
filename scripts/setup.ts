@@ -5,14 +5,12 @@ import { exeName, getGeminiConfigDir, nodeBin, openUrl, resolveProviderBinary } 
 
 export const PINNED_OMNIROUTE_VERSION = "3.8.54";
 export const PINNED_GEMINI_WEB2API_TAG = process.env.GEMINI_WEB2API_VERSION?.trim() || "v4.33.1";
-export const PINNED_AISTUDIO2API_TAG = process.env.AISTUDIO2API_VERSION?.trim() || "v0.3.16";
 
 interface CliOptions {
   dryRun: boolean;
   noStart: boolean;
   latest: boolean;
   allowUnverified: boolean;
-  withAistudio: boolean;
 }
 
 function parseArgs(argv: string[]): CliOptions {
@@ -20,7 +18,6 @@ function parseArgs(argv: string[]): CliOptions {
   let noStart = false;
   let latest = false;
   let allowUnverified = false;
-  let withAistudio = false;
 
   for (const arg of argv) {
     if (arg === "--dry-run" || arg === "-DryRun") {
@@ -31,15 +28,13 @@ function parseArgs(argv: string[]): CliOptions {
       latest = true;
     } else if (arg === "--allow-unverified") {
       allowUnverified = true;
-    } else if (arg === "--with-aistudio") {
-      withAistudio = true;
     } else if (arg === "--help" || arg === "-h") {
-      console.log("Usage: bun run scripts/setup.ts [--dry-run] [--no-start] [--latest] [--allow-unverified] [--with-aistudio]");
+      console.log("Usage: bun run scripts/setup.ts [--dry-run] [--no-start] [--latest] [--allow-unverified]");
       process.exit(0);
     }
   }
 
-  return { dryRun, noStart, latest, allowUnverified, withAistudio };
+  return { dryRun, noStart, latest, allowUnverified };
 }
 
 function logStep(step: string, message: string): void {
@@ -276,7 +271,6 @@ async function ensureProviderBinaries(repoRoot: string, tmpDir: string, options:
   const osPart = process.platform === "win32" ? "windows" : process.platform === "darwin" ? "darwin" : "linux";
   const archPart = process.arch === "x64" ? "amd64" : process.arch === "arm64" ? "arm64" : process.arch;
   const geminiTag = options.latest ? null : PINNED_GEMINI_WEB2API_TAG;
-  const aiStudioTag = options.latest ? null : PINNED_AISTUDIO2API_TAG;
 
   const geminiExe = exeName("gemini-web2api-go");
   const geminiCandidate = resolveProviderBinary(repoRoot, "gemini-web2api", "gemini-web2api-go");
@@ -315,75 +309,6 @@ async function ensureProviderBinaries(repoRoot: string, tmpDir: string, options:
       fs.chmodSync(destPath, 0o755);
     }
     logStep("providers", `Installed ${asset.name} -> ${destPath}`);
-  }
-
-  const aiStudioCandidate = resolveProviderBinary(repoRoot, "aistudio2api", "aistudio2api");
-  if (fs.existsSync(aiStudioCandidate)) {
-    logStep("providers", `aistudio2api found at ${aiStudioCandidate}`);
-  } else if (!options.withAistudio) {
-    logStep("providers", "Skipping optional aistudio2api download (default mode: web-only; pass --with-aistudio to install).");
-  } else if (options.dryRun) {
-    logStep(
-      "dry-run",
-      `Would fetch Mag1cFall/AIStudio2API (${aiStudioTag ?? "latest"}, ${osPart}/${archPart}) into ${path.join(repoRoot, "tools", "aistudio2api")}`
-    );
-  } else {
-    logStep("providers", `Downloading Mag1cFall/AIStudio2API (${aiStudioTag ?? "latest"}, ${osPart}/${archPart})...`);
-    const assets = await fetchReleaseAssets("Mag1cFall/AIStudio2API", aiStudioTag);
-    const asset =
-      assets.find((a) => {
-        const lower = a.name.toLowerCase();
-        return lower.includes(osPart) && lower.includes(archPart);
-      }) ??
-      (process.platform === "win32"
-        ? assets.find((a) => a.name.toLowerCase().includes("windows-amd64.zip"))
-        : undefined);
-    if (!asset) {
-      throw new Error(`No matching release asset in Mag1cFall/AIStudio2API for ${osPart}/${archPart}`);
-    }
-    const targetDir = path.join(repoRoot, "tools", "aistudio2api");
-    ensureDir(tmpDir, false);
-    ensureDir(targetDir, false);
-    const archivePath = path.join(tmpDir, asset.name);
-    const expectedSha = await resolveAssetExpectedSha256(asset, assets);
-    await downloadToFile(asset.browser_download_url, archivePath, tmpDir, expectedSha, options.allowUnverified);
-    try {
-      const extractCmd =
-        process.platform !== "win32" && asset.name.toLowerCase().endsWith(".zip")
-          ? ["unzip", "-o", archivePath, "-d", targetDir]
-          : ["tar", "-xf", archivePath, "-C", targetDir];
-      const extractRes = Bun.spawnSync(extractCmd, {
-        stdin: "ignore",
-        stdout: "inherit",
-        stderr: "inherit",
-      });
-      if (extractRes.exitCode !== 0) {
-        throw new Error(`Failed to extract ${asset.name} (exit code ${extractRes.exitCode})`);
-      }
-    } finally {
-      fs.rmSync(archivePath, { force: true });
-    }
-    const expectedBin = path.join(targetDir, exeName("aistudio2api"));
-    if (!fs.existsSync(expectedBin)) {
-      const findNested = (dir: string): string | null => {
-        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-          const full = path.join(dir, entry.name);
-          if (entry.isDirectory()) {
-            const hit = findNested(full);
-            if (hit) return hit;
-          } else if (entry.name.toLowerCase() === exeName("aistudio2api").toLowerCase()) {
-            return full;
-          }
-        }
-        return null;
-      };
-      const nested = findNested(targetDir);
-      if (nested) fs.renameSync(nested, expectedBin);
-    }
-    if (process.platform !== "win32" && fs.existsSync(expectedBin)) {
-      fs.chmodSync(expectedBin, 0o755);
-    }
-    logStep("providers", `Installed ${asset.name} -> ${expectedBin}`);
   }
 }
 

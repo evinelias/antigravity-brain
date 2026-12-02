@@ -385,16 +385,14 @@ describe("Phase 28: runToolCallingLoop & SSE delta.tool_calls", () => {
     expect(s.workflow.toolCallingReasoningEffort).toBe("medium");
 
     const defaults = normalizeBrainSettings({});
-    expect(defaults.execution.aistudioFirstEventTimeoutSec).toBe(60);
+    expect(defaults.providerMode).toBe("web-only");
     expect(defaults.workflow.maxToolSteps).toBe(16);
     expect(defaults.workflow.toolCallingReasoningEffort).toBe("medium");
 
     expect(resolveEffectiveProtocol("auto", "web-only", "auto")).toBe("legacy");
-    expect(resolveEffectiveProtocol("auto", "dual", "legacy")).toBe("native");
-    expect(resolveEffectiveProtocol("auto", "aistudio-only", "legacy")).toBe("native");
+    expect(resolveEffectiveProtocol("native", "web-only", "legacy")).toBe("native");
 
-    const prev = normalizeBrainSettings({});
-    expect(computeSettingsRestartRequired(prev, s, true)).toEqual([]);
+    expect(computeSettingsRestartRequired()).toEqual([]);
 
     const html = renderControlPanelHtml();
     expect(html).toContain("setToolCallingMode");

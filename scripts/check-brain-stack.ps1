@@ -2,7 +2,6 @@ $ErrorActionPreference = "SilentlyContinue"
 
 $services = @(
     @{ Name = "OmniRoute";         Url = "http://127.0.0.1:20128" },
-    @{ Name = "AIStudio2API";      Url = "http://127.0.0.1:2048/v1/models" },
     @{ Name = "gemini-web2api-go"; Url = "http://127.0.0.1:8083/v1/models" }
 )
 

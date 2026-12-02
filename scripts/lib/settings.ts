@@ -1,8 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
 
-export type ProviderMode = "dual" | "web-only" | "aistudio-only";
-export type ProviderTargetId = "gemini-web" | "aistudio";
+export type ProviderMode = "web-only";
+export type ProviderTargetId = "gemini-web";
 export type LimitValue = number | "unlimited";
 export type ToolCallingMode = "legacy" | "auto" | "native";
 export type ToolCallingReasoningEffort = "low" | "medium" | "high";
@@ -15,13 +15,11 @@ export interface BrainSettings {
     webModel: string;
     webThinkModel: string;
     webCodeModel: string;
-    aistudioModel: string;
   };
   execution: {
     maxRepairAttempts: LimitValue;
     runnerMaxTurns: LimitValue;
     requestTimeoutSec: number;
-    aistudioFirstEventTimeoutSec: number;
     mcpProgressHeartbeatMs: number;
   };
   workflow: {
@@ -63,17 +61,15 @@ export const DEFAULT_BRAIN_SETTINGS: BrainSettings = {
   providerMode: "web-only",
   routing: {
     thinkPrimary: "gemini-web",
-    codePrimary: "aistudio",
+    codePrimary: "gemini-web",
     webModel: "gemini-4-neon-thinking",
     webThinkModel: "gemini-4-neon-thinking",
     webCodeModel: "gemini-4-hydrogen",
-    aistudioModel: "gemini-4-hydrogen",
   },
   execution: {
     maxRepairAttempts: 2,
     runnerMaxTurns: 10,
     requestTimeoutSec: 300,
-    aistudioFirstEventTimeoutSec: 60,
     mcpProgressHeartbeatMs: 5000,
   },
   workflow: {
@@ -128,17 +124,11 @@ export function normalizeLimitValue(val: unknown, min: number, fallback: LimitVa
   return fallback;
 }
 
-function normalizeProviderMode(val: unknown): ProviderMode {
-  if (val === "web-only" || val === "aistudio-only" || val === "dual") {
-    return val;
-  }
-  return DEFAULT_BRAIN_SETTINGS.providerMode;
+function normalizeProviderMode(_val: unknown): ProviderMode {
+  return "web-only";
 }
 
-function normalizeTargetId(val: unknown, fallback: ProviderTargetId): ProviderTargetId {
-  if (val === "gemini-web" || val === "aistudio") {
-    return val;
-  }
+function normalizeTargetId(_val: unknown, fallback: ProviderTargetId): ProviderTargetId {
   return fallback;
 }
 
@@ -230,7 +220,6 @@ export function normalizeBrainSettings(input: unknown): BrainSettings {
       webModel: normalizedWebThinkModel,
       webThinkModel: normalizedWebThinkModel,
       webCodeModel: normalizedWebCodeModel,
-      aistudioModel: normalizeModelName(rawRouting.aistudioModel, DEFAULT_BRAIN_SETTINGS.routing.aistudioModel),
     },
     execution: {
       maxRepairAttempts: normalizeLimitValue(
@@ -248,12 +237,6 @@ export function normalizeBrainSettings(input: unknown): BrainSettings {
         30,
         1800,
         DEFAULT_BRAIN_SETTINGS.execution.requestTimeoutSec
-      ),
-      aistudioFirstEventTimeoutSec: clampInt(
-        rawExec.aistudioFirstEventTimeoutSec,
-        5,
-        180,
-        DEFAULT_BRAIN_SETTINGS.execution.aistudioFirstEventTimeoutSec
       ),
       mcpProgressHeartbeatMs: clampInt(
         rawExec.mcpProgressHeartbeatMs,
@@ -354,14 +337,8 @@ export function saveBrainSettings(
   return normalized;
 }
 
-export function resolveEnabledProviders(settings: BrainSettings): { geminiWeb: boolean; aistudio: boolean } {
-  if (settings.providerMode === "web-only") {
-    return { geminiWeb: true, aistudio: false };
-  }
-  if (settings.providerMode === "aistudio-only") {
-    return { geminiWeb: false, aistudio: true };
-  }
-  return { geminiWeb: true, aistudio: true };
+export function resolveEnabledProviders(_settings: BrainSettings): { geminiWeb: boolean } {
+  return { geminiWeb: true };
 }
 
 export function resolveComboTargets(settings: BrainSettings): {
@@ -369,29 +346,13 @@ export function resolveComboTargets(settings: BrainSettings): {
   "brain-code": string[];
   "brain-combo": string[];
 } {
-  const { webModel, webThinkModel, webCodeModel, aistudioModel, thinkPrimary, codePrimary } = settings.routing;
+  const { webModel, webThinkModel, webCodeModel } = settings.routing;
   const thinkWeb = webThinkModel || webModel;
   const codeWeb = webCodeModel || thinkWeb;
-  if (settings.providerMode === "web-only") {
-    const webCodeChain = codeWeb === thinkWeb ? [codeWeb] : [codeWeb, thinkWeb];
-    return {
-      "brain-think": [thinkWeb],
-      "brain-code": webCodeChain,
-      "brain-combo": [thinkWeb],
-    };
-  }
-  if (settings.providerMode === "aistudio-only") {
-    return {
-      "brain-think": [aistudioModel],
-      "brain-code": [aistudioModel],
-      "brain-combo": [aistudioModel],
-    };
-  }
-  const thinkOrder = thinkPrimary === "aistudio" ? [aistudioModel, thinkWeb] : [thinkWeb, aistudioModel];
-  const codeOrder = codePrimary === "gemini-web" ? [codeWeb, aistudioModel] : [aistudioModel, codeWeb];
+  const webCodeChain = codeWeb === thinkWeb ? [codeWeb] : [codeWeb, thinkWeb];
   return {
-    "brain-think": thinkOrder,
-    "brain-code": codeOrder,
-    "brain-combo": [...thinkOrder],
+    "brain-think": [thinkWeb],
+    "brain-code": webCodeChain,
+    "brain-combo": [thinkWeb],
   };
 }

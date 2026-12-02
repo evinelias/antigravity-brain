@@ -18,21 +18,20 @@ curl -fsSL https://raw.githubusercontent.com/evinelias/antigravity-brain/main/in
 
 ## Key Highlights
 
-- **3-Tier Quota Pooling**: Clubs **Gemini Web** (`127.0.0.1:8083`) + **AI Studio** (`127.0.0.1:2048`) + **Antigravity IDE** (last-resort fallback) together behind **OmniRoute** (`127.0.0.1:20128`) so routine planning, generation, and patching consume external web quotas first while your IDE quota stays near **0%**.
-- **Dual-Brain Split (`brain-think` + `brain-code`)**:
+- **Web-First Quota Pooling**: Clubs **Gemini Web (`127.0.0.1:8083`)** + **Antigravity IDE** (last-resort fallback) together behind **OmniRoute** (`127.0.0.1:20128`) so routine planning, generation, and patching consume external web quota first while your IDE quota stays near **0%**.
+- **Dual-Model Web Split (`brain-think` + `brain-code`)**:
   - **`brain-think`**: Routes heavy planning, architecture, and code reviews to **Gemini Web (`gemini-4-neon-thinking`, port `8083`)**.
-  - **`brain-code`**: Routes fast coding and surgical patching to **AI Studio (`gemini-4-hydrogen`, port `2048`)** with automatic failover to Gemini Web.
-  - **Tier 3 Fallback**: Antigravity IDE only steps in if both external quotas are exhausted.
+  - **`brain-code`**: Routes fast coding and surgical patching to **Gemini Web (`gemini-4-hydrogen`, port `8083`)** with automatic failover to `gemini-4-neon-thinking`.
+  - **Tier 2 Fallback**: Antigravity IDE only steps in if external Web quota is exhausted.
 - **Autonomous Looped Orchestration Outside Antigravity**: Run fully autonomous plan → edit → verify → repair loops completely outside the IDE at **0% IDE quota** using the headless runner, or invoke the same orchestration from inside Antigravity via `/brain-orchestrator`.
 
 ## Architecture
 
 - **Cross-Platform Runtime (`scripts/lib/platform.ts`, `scripts/setup.ts`)**: Shared OS-aware process, path, and binary resolution helpers powering portable setup and service management across Windows, Linux, and macOS.
-- **Control Panel (`[http://127.0.0.1:20129](http://127.0.0.1:20129)`)**: Guided 1–2–3 onboarding, live service health, quota/routing telemetry (`GET /api/status` with TTL cache), and zero-config MCP key provisioning (`.omniroute-data/mcp-bridge.json`).
-- **OmniRoute (`[http://127.0.0.1:20128](http://127.0.0.1:20128)`)**: Dual-combo priority failover router managing `brain-think` (planning/review via Gemini Web primary) and `brain-code` (fast coding via AI Studio primary with Gemini Web fallback), alongside `brain-combo`, across:
-  1. **Gemini Web (`gemini-web2api-go`)** (`127.0.0.1:8083`, `gemini-4-neon-thinking`)
-  2. **AIStudio2API** (`127.0.0.1:2048`, `gemini-4-hydrogen`, `FIRST_EVENT_TIMEOUT=15`)
-  3. **Antigravity IDE** (last-resort fallback when both external quotas are depleted)
+- **Control Panel (`[http://127.0.0.1:20129](http://127.0.0.1:20129)`)**: Guided 1–2 onboarding, live service health, quota/routing telemetry (`GET /api/status` with TTL cache), and zero-config MCP key provisioning (`.omniroute-data/mcp-bridge.json`).
+- **OmniRoute (`[http://127.0.0.1:20128](http://127.0.0.1:20128)`)**: Priority router managing `brain-think` (`gemini-4-neon-thinking`) and `brain-code` (`gemini-4-hydrogen` → `gemini-4-neon-thinking`), alongside `brain-combo`, backed by:
+  1. **Gemini Web (`gemini-web2api-go`)** (`127.0.0.1:8083`, `gemini-4-neon-thinking` & `gemini-4-hydrogen`)
+  2. **Antigravity IDE** (last-resort fallback when external quota is depleted)
 - **MCP Server (`scripts/brain-mcp.ts`)**: Exposes `check_brain_status`, `consult_brain`, and `consult_brain_apply` over stdio with streaming SSE, 5s MCP progress heartbeats, path-safe direct-to-disk writes, surgical `===PATCH:===` diffs, automatic `.orchestrator/history/backups/` snapshots, and `verifyCmd` auto-repair inside `consult_brain_apply`.
 
 ## Autonomous Orchestration: Two Workflows
@@ -61,7 +60,6 @@ The headless runner maintains file-backed memory in `.orchestrator/` (`MEMORY.md
 - **Bun** (`>= 1.1`) and **Node.js** (`>= 20`)
 - Local binaries placed under `tools/` (gitignored):
   - `tools/omniroute/` (`omniroute`)
-  - `tools/aistudio2api/` (`aistudio2api.exe` on Windows, `aistudio2api` on Linux/macOS)
   - `tools/gemini-web2api/` (`gemini-web2api-go.exe` on Windows, `gemini-web2api-go` on Linux/macOS)
 
 ## One-Click / One-Command Quick Start
@@ -89,11 +87,9 @@ The headless runner maintains file-backed memory in `.orchestrator/` (`MEMORY.md
 
 Open the collapsible **Customize & Settings** panel at `http://127.0.0.1:20129` (backed by `GET`/`POST /api/settings` and persisted in `.omniroute-data/brain-settings.json`):
 
-- **Provider Modes**:
-  - `web-only` *(default)*: Sign in to Gemini Web (`8083`) only and route `brain-think` (`webThinkModel`, default `gemini-4-neon-thinking`) and `brain-code` (`webCodeModel`, default `gemini-4-hydrogen`, falling back to `webThinkModel`) through `gemini-web2api-go` with zero AI Studio overhead.
-  - `dual`: Use Gemini Web (`8083`) and optional AI Studio (`2048`, install via `bun run scripts/setup.ts --with-aistudio`) simultaneously with automatic fallback and configurable `thinkPrimary` / `codePrimary` routing.
-  - `aistudio-only`: Use optional AI Studio (`2048`) only for both `brain-think` and `brain-code`.
-- **Model & Limit Controls**: Override `webThinkModel` / `webCodeModel` / `aistudioModel`, set `maxRepairAttempts` (`0+` or `unlimited`, guarded by a no-op circuit breaker) and `runnerMaxTurns` (`1+` or `unlimited`), tune `requestTimeoutSec` (`30–1800`), `aistudioFirstEventTimeoutSec` (`5–180`, default `60`), `mcpProgressHeartbeatMs` (`1000–30000`), and toggle `workflow.autoPushOnPhaseComplete`.
+- **Web Routing & Model Controls**:
+  - `web-only` architecture: Sign in to Gemini Web (`8083`) and route `brain-think` (`webThinkModel`, default `gemini-4-neon-thinking`) and `brain-code` (`webCodeModel`, default `gemini-4-hydrogen`, falling back to `webThinkModel`) through `gemini-web2api-go`.
+- **Limit Controls**: Override `webThinkModel` / `webCodeModel`, set `maxRepairAttempts` (`0+` or `unlimited`, guarded by a no-op circuit breaker) and `runnerMaxTurns` (`1+` or `unlimited`), tune `requestTimeoutSec` (`30–1800`), `mcpProgressHeartbeatMs` (`1000–30000`), and toggle `workflow.autoPushOnPhaseComplete`.
 - **Workspace & Execution Security**: Configure `security.allowedWorkspaces` (or **Allowed Workspaces** in the Control Panel) to restrict MCP workspace access and `security.verificationProfiles` for profile-restricted `run_verify`; `.orchestrator/` is protected from worker writes (including symlink aliases), `readHandoutFile()` enforces canonical workspace containment, `verifyCmd` runs shell-free (`shell: false`), and multi-file edits use transactional staging with collision-free backups and rollback.
 - **Brain 2.0 Opt-In Native Tool Calling**: Set `workflow.toolCallingMode` (`legacy` | `auto` | `native`, default `legacy`; `auto` resolves to `legacy` in `web-only` mode), `workflow.maxToolSteps` (`1–50`, default `16`), `workflow.maxToolCalls` (`24`), `workflow.maxToolCallsPerRound` (`8`), and `workflow.toolCallingReasoningEffort` (`low` | `medium` | `high`, default `medium`); pass `protocol` to `consult_brain_apply` or `--protocol <legacy|auto|native>` to `scripts/brain-runner.ts`, and test provider compatibility via `bun run scripts/poc-tool-calling.ts --dry-run`.
 

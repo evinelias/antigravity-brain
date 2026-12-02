@@ -11,7 +11,6 @@ param(
     [switch]$DryRun,
     [switch]$NoStart,
     [string]$ToolsDir,
-    [string]$AIStudio2ApiUrl,
     [string]$GeminiWeb2ApiUrl
 )
 
@@ -170,14 +169,6 @@ try {
 
     # 1b. Check web provider binaries (optional copy from -ToolsDir or download from GitHub release URLs)
     $providerBins = @(
-        @{
-            Label   = "tools/aistudio2api/aistudio2api.exe"
-            ExeName = "aistudio2api.exe"
-            SubDir  = "aistudio2api"
-            Path    = (Join-Path $RepoRoot "tools\aistudio2api\aistudio2api.exe")
-            Url     = $AIStudio2ApiUrl
-            Hint    = "Download AIStudio2API v0.3.16 (aistudio2api.exe) and place it at tools\aistudio2api\aistudio2api.exe (or pass -ToolsDir <dir> / -AIStudio2ApiUrl <url>)."
-        },
         @{
             Label   = "tools/gemini-web2api/gemini-web2api-go.exe"
             ExeName = "gemini-web2api-go.exe"

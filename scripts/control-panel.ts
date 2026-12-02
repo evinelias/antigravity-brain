@@ -1,4 +1,4 @@
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { renderControlPanelHtml } from "./control-panel-ui.ts";
@@ -21,44 +21,27 @@ const OMNIROUTE_DATA = path.join(WORKSPACE_ROOT, ".omniroute-data");
 const OMNIROUTE_ENV = path.join(OMNIROUTE_DATA, ".env");
 const MCP_BRIDGE_PATH = path.join(OMNIROUTE_DATA, "mcp-bridge.json");
 
-const AISTUDIO_DIR = path.join(WORKSPACE_ROOT, "tools", "aistudio2api");
-const AISTUDIO_DATA = path.join(WORKSPACE_ROOT, ".aistudio2api-data");
-const AISTUDIO_AUTH_DIR = path.join(AISTUDIO_DATA, "auth");
-const AISTUDIO_ENV = path.join(AISTUDIO_DATA, ".env");
-
 const GEMINI_WEB_DATA = path.join(WORKSPACE_ROOT, ".gemini-web2api-data");
 const GEMINI_WEB_CONFIG = path.join(GEMINI_WEB_DATA, "config.json");
 
 const CONTROL_PORT = 20129;
 const OMNIROUTE_PORT = 20128;
-const AISTUDIO_PORT = 2048;
 const GEMINI_WEB_PORT = 8083;
 const CHROME_CDP_PORT = 9225;
 
 mkdirSync(LOGS_DIR, { recursive: true });
 mkdirSync(OMNIROUTE_DATA, { recursive: true });
-mkdirSync(AISTUDIO_AUTH_DIR, { recursive: true });
 mkdirSync(GEMINI_WEB_DATA, { recursive: true });
 
 interface ManagedPids {
   omniroute?: number;
-  aistudio2api?: number;
   geminiWeb2api?: number;
   chromeLogin?: number;
 }
 
 const managedProcs = new Map<keyof ManagedPids, ReturnType<typeof Bun.spawn>>();
-let aistudioLoginRunning = false;
-let aistudioLogs: string[] = [];
 let lastComboModels: string[] = [];
 let lastSyncMessage = "";
-
-function pushAistudioLog(line: string) {
-  const clean = line.replace(/(Bearer\s+|cookie[=:]\s*|password[=:]\s*)[^\s;]+/gi, "$1[REDACTED]").trim();
-  if (!clean) return;
-  aistudioLogs.push(clean);
-  if (aistudioLogs.length > 30) aistudioLogs = aistudioLogs.slice(-30);
-}
 
 function loadPids(): ManagedPids {
   try {
@@ -228,81 +211,6 @@ async function ensureGeminiWebRunning() {
   await startService("geminiWeb2api", [exe, "-config", "config.json"], GEMINI_WEB_DATA, {}, "gemini-web2api");
 }
 
-function syncLegacyAistudioAuth() {
-  const legacyDir = path.join(AISTUDIO_DIR, "auth");
-  try {
-    mkdirSync(AISTUDIO_AUTH_DIR, { recursive: true });
-    if (readdirSync(AISTUDIO_AUTH_DIR).some((f) => !f.startsWith("."))) return;
-    if (!existsSync(legacyDir)) return;
-    for (const f of readdirSync(legacyDir)) {
-      if (f.startsWith(".")) continue;
-      const src = path.join(legacyDir, f);
-      const dst = path.join(AISTUDIO_AUTH_DIR, f);
-      try {
-        cpSync(src, dst, { recursive: true });
-      } catch { /* ignore locked */ }
-    }
-  } catch { /* ignore */ }
-}
-
-function hasAistudioAuth(): boolean {
-  syncLegacyAistudioAuth();
-  try {
-    return readdirSync(AISTUDIO_AUTH_DIR).some((f) => !f.startsWith("."));
-  } catch {
-    return false;
-  }
-}
-
-function ensureAistudioEnv() {
-  const envMap = parseEnvFile(AISTUDIO_ENV);
-  let changed = false;
-  if (envMap.AUTO_START !== "true") {
-    envMap.AUTO_START = "true";
-    changed = true;
-  }
-  if (envMap.LISTEN_ADDR !== `127.0.0.1:${AISTUDIO_PORT}`) {
-    envMap.LISTEN_ADDR = `127.0.0.1:${AISTUDIO_PORT}`;
-    changed = true;
-  }
-  const desiredFirstEventTimeout = String(
-    loadBrainSettings(WORKSPACE_ROOT).execution.aistudioFirstEventTimeoutSec
-  );
-  if (envMap.FIRST_EVENT_TIMEOUT !== desiredFirstEventTimeout) {
-    envMap.FIRST_EVENT_TIMEOUT = desiredFirstEventTimeout;
-    changed = true;
-  }
-  if (changed || !existsSync(AISTUDIO_ENV)) {
-    const content = Object.entries(envMap)
-      .map(([k, v]) => `${k}=${v}`)
-      .join("\n") + "\n";
-    writeFileSync(AISTUDIO_ENV, content, "utf8");
-  }
-}
-
-async function ensureAistudioRunning(force = false) {
-  if (!force && !hasAistudioAuth()) return;
-  if (await isPortListening(AISTUDIO_PORT)) return;
-  ensureAistudioEnv();
-  const exe = resolveProviderBinary(WORKSPACE_ROOT, "aistudio2api", "aistudio2api");
-  if (!existsSync(exe)) return;
-  const aistudioEnv = parseEnvFile(AISTUDIO_ENV);
-  await startService(
-    "aistudio2api",
-    [exe, "-listen", `127.0.0.1:${AISTUDIO_PORT}`, "-auth", AISTUDIO_AUTH_DIR],
-    AISTUDIO_DATA,
-    {
-      ...aistudioEnv,
-      XDG_CACHE_HOME: path.join(AISTUDIO_DATA, "cache"),
-      XDG_DATA_HOME: AISTUDIO_DATA,
-      XDG_CONFIG_HOME: path.join(AISTUDIO_DATA, "config"),
-      LOCALAPPDATA: path.join(AISTUDIO_DATA, "localappdata"),
-      APPDATA: path.join(AISTUDIO_DATA, "appdata"),
-    },
-    "aistudio2api"
-  );
-}
-
 let cachedOmniCookie: string | null = null;
 let lastOmniLoginFailAt = 0;
 
@@ -407,12 +315,6 @@ async function getGeminiWebClientKey(): Promise<string> {
   } catch {
     return "";
   }
-}
-
-function getAistudioClientKey(): string {
-  const env = parseEnvFile(AISTUDIO_ENV);
-  const raw = env.PROXY_API_KEY || "";
-  return raw.split(",")[0]?.trim() || "local-aistudio";
 }
 
 async function fetchModels(url: string, apiKey?: string): Promise<string[]> {
@@ -520,22 +422,14 @@ async function syncBrainCombo(): Promise<{ ok: boolean; models: string[]; messag
   if (!cookie) return { ok: false, models: [], message: "Could not authenticate to OmniRoute." };
 
   const settings = loadBrainSettings(WORKSPACE_ROOT);
-  const enabled = resolveEnabledProviders(settings);
-
-  const aistudioModels = enabled.aistudio
-    ? await fetchModels(`http://127.0.0.1:${AISTUDIO_PORT}/v1/models`, getAistudioClientKey())
-    : [];
-  const geminiKey = enabled.geminiWeb ? await getGeminiWebClientKey() : "";
-  const geminiModels = enabled.geminiWeb
-    ? await fetchModels(`http://127.0.0.1:${GEMINI_WEB_PORT}/v1/models`, geminiKey)
-    : [];
+  const geminiKey = await getGeminiWebClientKey();
+  const geminiModels = await fetchModels(`http://127.0.0.1:${GEMINI_WEB_PORT}/v1/models`, geminiKey);
 
   let geminiThinkRef: string | null = null;
   let geminiCodeRef: string | null = null;
-  let aiRef: string | null = null;
   const errors: string[] = [];
 
-  if (enabled.geminiWeb && geminiModels.length > 0) {
+  if (geminiModels.length > 0) {
     const bestThink = pickBestModel(geminiModels, [
       settings.routing.webThinkModel,
       settings.routing.webModel,
@@ -568,33 +462,8 @@ async function syncBrainCombo(): Promise<{ ok: boolean; models: string[]; messag
     }
   }
 
-  if (enabled.aistudio && aistudioModels.length > 0) {
-    const best = pickBestModel(aistudioModels, [
-      settings.routing.aistudioModel,
-      "gemini-4-hydrogen",
-      "gemini-4-neon",
-      "gemini-3.1-pro-preview",
-      "gemini-3.8-flash",
-    ]);
-    if (best) {
-      const wired = await upsertProviderAndConnection(cookie, {
-        name: "AIStudio Local",
-        prefix: "aistudio-local",
-        baseUrl: `http://127.0.0.1:${AISTUDIO_PORT}/v1`,
-        apiKey: getAistudioClientKey(),
-        defaultModel: best,
-      });
-      if (wired) aiRef = wired.modelRef;
-      else errors.push("Failed to wire aistudio-local node in OmniRoute.");
-    }
-  }
-
-  const orderRefs = (primary: "gemini-web" | "aistudio", gemRef: string | null): string[] => {
-    const ordered = primary === "aistudio" ? [aiRef, gemRef] : [gemRef, aiRef];
-    return ordered.filter((r): r is string => Boolean(r));
-  };
-
-  const webCodeChain =
+  const thinkModels = geminiThinkRef ? [geminiThinkRef] : [];
+  const codeModels =
     geminiCodeRef && geminiThinkRef && geminiCodeRef !== geminiThinkRef
       ? [geminiCodeRef, geminiThinkRef]
       : geminiCodeRef
@@ -602,20 +471,6 @@ async function syncBrainCombo(): Promise<{ ok: boolean; models: string[]; messag
         : geminiThinkRef
           ? [geminiThinkRef]
           : [];
-
-  const thinkModels =
-    settings.providerMode === "web-only"
-      ? (geminiThinkRef ? [geminiThinkRef] : [])
-      : settings.providerMode === "aistudio-only"
-        ? (aiRef ? [aiRef] : [])
-        : orderRefs(settings.routing.thinkPrimary, geminiThinkRef);
-
-  const codeModels =
-    settings.providerMode === "web-only"
-      ? webCodeChain
-      : settings.providerMode === "aistudio-only"
-        ? (aiRef ? [aiRef] : [])
-        : orderRefs(settings.routing.codePrimary, geminiCodeRef);
 
   const targets = thinkModels.length > 0 ? thinkModels : codeModels;
 
@@ -737,11 +592,9 @@ async function stopAllManaged() {
 
 async function bootstrap() {
   ensureOmnirouteEnv();
-  const enabled = resolveEnabledProviders(loadBrainSettings(WORKSPACE_ROOT));
   await Promise.all([
     ensureOmnirouteRunning(),
-    enabled.geminiWeb ? ensureGeminiWebRunning() : Promise.resolve(),
-    enabled.aistudio ? ensureAistudioRunning(false) : Promise.resolve(),
+    ensureGeminiWebRunning(),
   ]);
   for (let i = 0; i < 30; i++) {
     try {
@@ -758,103 +611,48 @@ async function bootstrap() {
 
 export interface ComboRouteStatus {
   configuredOrder: string[];
-  activeMode: "PRIMARY" | "FALLBACK" | "UNAVAILABLE";
-  activeProvider: "aistudio2api" | "gemini-web2api-go" | null;
+  activeMode: "PRIMARY" | "UNAVAILABLE";
+  activeProvider: "gemini-web2api-go" | null;
   reason?: string;
 }
 
-export function computeSettingsRestartRequired(
-  prev: BrainSettings,
-  next: BrainSettings,
-  aistudioOnline: boolean
-): string[] {
-  const restartRequired: string[] = [];
-  if (prev.execution.aistudioFirstEventTimeoutSec !== next.execution.aistudioFirstEventTimeoutSec && aistudioOnline) {
-    restartRequired.push("aistudio2api");
-  }
-  return restartRequired;
+export function computeSettingsRestartRequired(): string[] {
+  return [];
 }
 
 export function computeComboRoutingState(
   providers: {
-    aistudioReady: boolean;
-    aistudioReason?: string;
     geminiWebReady: boolean;
     geminiWebReason?: string;
   },
   combos: { brainThinkChain: string[]; brainCodeChain: string[] },
   settings?: BrainSettings
 ): { brainThink: ComboRouteStatus; brainCode: ComboRouteStatus } {
-  const mode = settings?.providerMode ?? "dual";
   const resolved = settings ? resolveComboTargets(settings) : null;
 
   const thinkOrder =
     combos.brainThinkChain.length > 0
       ? combos.brainThinkChain
-      : (resolved?.["brain-think"] ?? ["gemini-web2api-go/gemini-4-neon-thinking", "aistudio2api/gemini-4-hydrogen"]);
+      : (resolved?.["brain-think"] ?? ["gemini-web2api-go/gemini-4-neon-thinking"]);
   const codeOrder =
     combos.brainCodeChain.length > 0
       ? combos.brainCodeChain
-      : (resolved?.["brain-code"] ?? ["aistudio2api/gemini-4-hydrogen", "gemini-web2api-go/gemini-4-neon-thinking"]);
+      : (resolved?.["brain-code"] ?? ["gemini-web2api-go/gemini-4-hydrogen", "gemini-web2api-go/gemini-4-neon-thinking"]);
 
-  const evaluateSlot = (primary: "gemini-web" | "aistudio", order: string[]): ComboRouteStatus => {
-    if (mode === "web-only") {
-      return providers.geminiWebReady
-        ? { configuredOrder: order, activeMode: "PRIMARY", activeProvider: "gemini-web2api-go" }
-        : {
-            configuredOrder: order,
-            activeMode: "UNAVAILABLE",
-            activeProvider: null,
-            reason: providers.geminiWebReason || "Gemini Web (8083) unavailable (mode: web-only)",
-          };
-    }
-    if (mode === "aistudio-only") {
-      return providers.aistudioReady
-        ? { configuredOrder: order, activeMode: "PRIMARY", activeProvider: "aistudio2api" }
-        : {
-            configuredOrder: order,
-            activeMode: "UNAVAILABLE",
-            activeProvider: null,
-            reason: providers.aistudioReason || "AI Studio (2048) unavailable (mode: aistudio-only)",
-          };
-    }
-    if (primary === "gemini-web") {
-      return providers.geminiWebReady
-        ? { configuredOrder: order, activeMode: "PRIMARY", activeProvider: "gemini-web2api-go" }
-        : providers.aistudioReady
-          ? {
-              configuredOrder: order,
-              activeMode: "FALLBACK",
-              activeProvider: "aistudio2api",
-              reason: providers.geminiWebReason || "Gemini Web (8083) unavailable — falling back to AI Studio (2048)",
-            }
-          : {
-              configuredOrder: order,
-              activeMode: "UNAVAILABLE",
-              activeProvider: null,
-              reason: "Both Gemini Web (8083) and AI Studio (2048) unavailable",
-            };
-    }
-    return providers.aistudioReady
-      ? { configuredOrder: order, activeMode: "PRIMARY", activeProvider: "aistudio2api" }
-      : providers.geminiWebReady
-        ? {
-            configuredOrder: order,
-            activeMode: "FALLBACK",
-            activeProvider: "gemini-web2api-go",
-            reason: providers.aistudioReason || "AI Studio (2048) unavailable/unauthenticated — falling back to Gemini Web (8083)",
-          }
-        : {
-            configuredOrder: order,
-            activeMode: "UNAVAILABLE",
-            activeProvider: null,
-            reason: "Both AI Studio (2048) and Gemini Web (8083) unavailable",
-          };
+  const evaluateSlot = (order: string[]): ComboRouteStatus => {
+    return providers.geminiWebReady
+      ? { configuredOrder: order, activeMode: "PRIMARY", activeProvider: "gemini-web2api-go" }
+      : {
+          configuredOrder: order,
+          activeMode: "UNAVAILABLE",
+          activeProvider: null,
+          reason: providers.geminiWebReason || "Gemini Web (8083) unavailable",
+        };
   };
 
   return {
-    brainThink: evaluateSlot(settings?.routing.thinkPrimary ?? "gemini-web", thinkOrder),
-    brainCode: evaluateSlot(settings?.routing.codePrimary ?? "aistudio", codeOrder),
+    brainThink: evaluateSlot(thinkOrder),
+    brainCode: evaluateSlot(codeOrder),
   };
 }
 
@@ -866,18 +664,12 @@ async function buildStatusPayload(): Promise<Record<string, unknown>> {
   const settings = loadBrainSettings(WORKSPACE_ROOT);
   const enabledProviders = resolveEnabledProviders(settings);
 
-  const [omniOnline, aiOnline, gemOnline] = await Promise.all([
+  const [omniOnline, gemOnline] = await Promise.all([
     isPortListening(OMNIROUTE_PORT),
-    enabledProviders.aistudio ? isPortListening(AISTUDIO_PORT) : Promise.resolve(false),
-    enabledProviders.geminiWeb ? isPortListening(GEMINI_WEB_PORT) : Promise.resolve(false),
+    isPortListening(GEMINI_WEB_PORT),
   ]);
 
-  const aistudioEnv = enabledProviders.aistudio ? parseEnvFile(AISTUDIO_ENV) : {};
-
-  const [aiModelsRes, gemBundleRes, omniTelRes] = await Promise.allSettled([
-    enabledProviders.aistudio && aiOnline
-      ? fetchModels(`http://127.0.0.1:${AISTUDIO_PORT}/v1/models`, getAistudioClientKey())
-      : Promise.resolve([] as string[]),
+  const [gemBundleRes, omniTelRes] = await Promise.allSettled([
     (async () => {
       if (!gemOnline) {
         return { models: [] as string[], cookieCount: 0, telemetry: "Telemetry unavailable" as unknown };
@@ -991,8 +783,6 @@ async function buildStatusPayload(): Promise<Record<string, unknown>> {
     })(),
   ]);
 
-  const aiModels = aiModelsRes.status === "fulfilled" ? aiModelsRes.value : [];
-  const aiAuth = enabledProviders.aistudio ? hasAistudioAuth() : false;
   const gemBundle =
     gemBundleRes.status === "fulfilled"
       ? gemBundleRes.value
@@ -1000,24 +790,12 @@ async function buildStatusPayload(): Promise<Record<string, unknown>> {
   const rawOmni = omniTelRes.status === "fulfilled" ? omniTelRes.value : "Telemetry unavailable";
   const routingState = computeComboRoutingState(
     {
-      aistudioReady: enabledProviders.aistudio && aiOnline && aiAuth && aiModels.length > 0,
-      aistudioReason: !enabledProviders.aistudio
-        ? "Disabled by providerMode"
-        : !aiOnline
-          ? "AI Studio (2048) unreachable — falling back to Gemini Web (8083)"
-          : !aiAuth
-            ? "AI Studio (2048) unauthenticated — falling back to Gemini Web (8083)"
-            : aiModels.length === 0
-              ? "AI Studio (2048) has no models — falling back to Gemini Web (8083)"
-              : undefined,
-      geminiWebReady: enabledProviders.geminiWeb && gemOnline && gemBundle.cookieCount > 0 && gemBundle.models.length > 0,
-      geminiWebReason: !enabledProviders.geminiWeb
-        ? "Disabled by providerMode"
-        : !gemOnline
-          ? "Gemini Web (8083) unreachable — falling back to AI Studio (2048)"
-          : gemBundle.cookieCount === 0
-            ? "Gemini Web (8083) has no session cookies — falling back to AI Studio (2048)"
-            : undefined,
+      geminiWebReady: gemOnline && gemBundle.cookieCount > 0 && gemBundle.models.length > 0,
+      geminiWebReason: !gemOnline
+        ? "Gemini Web (8083) unreachable"
+        : gemBundle.cookieCount === 0
+          ? "Gemini Web (8083) has no session cookies"
+          : undefined,
     },
     {
       brainThinkChain:
@@ -1036,35 +814,20 @@ async function buildStatusPayload(): Promise<Record<string, unknown>> {
 
   return {
     omniroute: { online: omniOnline, port: OMNIROUTE_PORT },
-    aistudio: {
-      online: aiOnline,
-      port: AISTUDIO_PORT,
-      hasAuth: hasAistudioAuth(),
-      modelCount: aiModels.length,
-      disabled: !enabledProviders.aistudio,
-    },
     geminiWeb: {
       online: gemOnline,
       port: GEMINI_WEB_PORT,
       cookieCount: gemBundle.cookieCount,
       modelCount: gemBundle.models.length,
-      disabled: !enabledProviders.geminiWeb,
+      disabled: false,
     },
     settings,
     enabledProviders,
     mcpBridgeReady: existsSync(MCP_BRIDGE_PATH),
     brainComboModels: lastComboModels,
     lastSyncMessage,
-    aistudioLoginRunning,
-    aistudioLogs,
     telemetry: {
       geminiWeb: gemBundle.telemetry,
-      aistudio: {
-        authState: hasAistudioAuth() ? "authenticated" : "unauthenticated",
-        firstEventTimeout: aistudioEnv.FIRST_EVENT_TIMEOUT || "unset",
-        health: aiOnline ? "online" : "offline",
-        modelCount: aiModels.length,
-      },
       omniroute: omniTelemetry,
     },
   };
@@ -1138,67 +901,6 @@ if (import.meta.main) {
 
     if (req.method === "GET" && url.pathname === "/api/secrets/gemini-admin-token") {
       return Response.json({ value: getGeminiWebConfig().admin_token || "" });
-    }
-
-    if (req.method === "POST" && url.pathname === "/api/login/aistudio") {
-      if (aistudioLoginRunning) {
-        return Response.json({ ok: true, message: "AI Studio login already in progress." });
-      }
-      const exe = resolveProviderBinary(WORKSPACE_ROOT, "aistudio2api", "aistudio2api");
-      if (!existsSync(exe)) {
-        return Response.json({ ok: false, error: `aistudio2api binary not found at ${exe}` }, { status: 500 });
-      }
-      aistudioLoginRunning = true;
-      aistudioLogs = ["Starting isolated AI Studio login (Secondary Account B only)..."];
-
-      const proc = Bun.spawn([exe, "-auth", AISTUDIO_AUTH_DIR, "setup", "--login"], {
-        cwd: AISTUDIO_DATA,
-        env: {
-          ...process.env,
-          TEMP: TMP_RUNTIME,
-          TMP: TMP_RUNTIME,
-          XDG_CACHE_HOME: path.join(AISTUDIO_DATA, "cache"),
-          XDG_DATA_HOME: AISTUDIO_DATA,
-          XDG_CONFIG_HOME: path.join(AISTUDIO_DATA, "config"),
-          LOCALAPPDATA: path.join(AISTUDIO_DATA, "localappdata"),
-          APPDATA: path.join(AISTUDIO_DATA, "appdata"),
-        },
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-
-      const readStream = async (stream: ReadableStream<Uint8Array> | null) => {
-        if (!stream) return;
-        const reader = stream.getReader();
-        const dec = new TextDecoder();
-        while (true) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          for (const line of dec.decode(value).split(/\r?\n/)) pushAistudioLog(line);
-        }
-      };
-
-      void Promise.all([readStream(proc.stdout), readStream(proc.stderr)]);
-      void proc.exited.then(async (code) => {
-        aistudioLoginRunning = false;
-        pushAistudioLog(`Login exited with code ${code}`);
-        if (code === 0) {
-          syncLegacyAistudioAuth();
-          const existingProc = managedProcs.get("aistudio2api");
-          if (existingProc) {
-            try { stopPid(existingProc.pid); existingProc.kill(); } catch { /* ignore */ }
-            managedProcs.delete("aistudio2api");
-            updatePid("aistudio2api", undefined);
-            await Bun.sleep(1000);
-          }
-          await ensureAistudioRunning(true);
-          await Bun.sleep(2500);
-          await syncBrainCombo();
-          statusCache = null;
-        }
-      });
-
-      return Response.json({ ok: true, message: "AI Studio login window launched." });
     }
 
     if (req.method === "POST" && url.pathname === "/api/login/gemini-web/open") {
@@ -1315,11 +1017,7 @@ if (import.meta.main) {
         const settings = saveBrainSettings(body, WORKSPACE_ROOT);
         const enabledProviders = resolveEnabledProviders(settings);
         const resolvedCombos = resolveComboTargets(settings);
-        const aistudioOnline = await isPortListening(AISTUDIO_PORT);
-        if (prev.execution.aistudioFirstEventTimeoutSec !== settings.execution.aistudioFirstEventTimeoutSec) {
-          ensureAistudioEnv();
-        }
-        const restartRequired = computeSettingsRestartRequired(prev, settings, aistudioOnline);
+        const restartRequired = computeSettingsRestartRequired();
 
         let comboSynced = false;
         if (await isPortListening(OMNIROUTE_PORT)) {

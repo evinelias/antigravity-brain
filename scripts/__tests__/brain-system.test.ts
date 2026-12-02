@@ -77,37 +77,28 @@ describe("sanitizeWorkerNote neutrality guard", () => {
 });
 
 describe("computeComboRoutingState", () => {
-  test("reports brain-code PRIMARY when AI Studio is ready", () => {
+  test("reports PRIMARY via gemini-web2api-go when Gemini Web is ready", () => {
     const state = computeComboRoutingState(
-      { aistudioReady: true, geminiWebReady: true },
+      { geminiWebReady: true },
       { brainThinkChain: [], brainCodeChain: [] }
     );
     expect(state.brainThink).toMatchObject({ activeMode: "PRIMARY", activeProvider: "gemini-web2api-go" });
-    expect(state.brainCode).toMatchObject({ activeMode: "PRIMARY", activeProvider: "aistudio2api" });
+    expect(state.brainCode).toMatchObject({ activeMode: "PRIMARY", activeProvider: "gemini-web2api-go" });
   });
 
-  test("reports brain-code FALLBACK when AI Studio is down/unauth and Gemini Web is ready", () => {
+  test("reports UNAVAILABLE when Gemini Web is down/unauth", () => {
     const state = computeComboRoutingState(
       {
-        aistudioReady: false,
-        aistudioReason: "AI Studio (2048) unauthenticated",
-        geminiWebReady: true,
+        geminiWebReady: false,
+        geminiWebReason: "Gemini Web (8083) unreachable",
       },
       { brainThinkChain: [], brainCodeChain: [] }
     );
-    expect(state.brainCode).toMatchObject({
-      activeMode: "FALLBACK",
-      activeProvider: "gemini-web2api-go",
-      reason: "AI Studio (2048) unauthenticated",
+    expect(state.brainThink).toMatchObject({
+      activeMode: "UNAVAILABLE",
+      activeProvider: null,
+      reason: "Gemini Web (8083) unreachable",
     });
-  });
-
-  test("reports UNAVAILABLE when both providers are down/unauth", () => {
-    const state = computeComboRoutingState(
-      { aistudioReady: false, geminiWebReady: false },
-      { brainThinkChain: [], brainCodeChain: [] }
-    );
-    expect(state.brainThink.activeMode).toBe("UNAVAILABLE");
     expect(state.brainCode.activeMode).toBe("UNAVAILABLE");
   });
 });
@@ -244,15 +235,12 @@ describe("brain-runner contextFiles, result parsing, and turn limits", () => {
 describe("platform & setup hardening", () => {
   test("resolveProviderBinary prefers arch-specific binary when present", () => {
     const repoDir = path.resolve(".tmp-runtime", `test-platform-${Date.now()}`);
-    const archDir = path.join(repoDir, "tools", "aistudio2api", `${process.platform}-${process.arch}`);
-    const archBin = path.join(archDir, exeName("aistudio2api"));
+    const archDir = path.join(repoDir, "tools", "gemini-web2api", `${process.platform}-${process.arch}`);
+    const archBin = path.join(archDir, exeName("gemini-web2api-go"));
     fs.mkdirSync(archDir, { recursive: true });
     fs.writeFileSync(archBin, "bin", "utf8");
     try {
-      expect(resolveProviderBinary(repoDir, "aistudio2api", "aistudio2api")).toBe(archBin);
-      expect(resolveProviderBinary(repoDir, "gemini-web2api", "gemini-web2api-go")).toBe(
-        path.join(repoDir, "tools", "gemini-web2api", exeName("gemini-web2api-go"))
-      );
+      expect(resolveProviderBinary(repoDir, "gemini-web2api", "gemini-web2api-go")).toBe(archBin);
     } finally {
       fs.rmSync(repoDir, { recursive: true, force: true });
     }
@@ -275,7 +263,7 @@ describe("platform & setup hardening", () => {
   });
 });
 
-describe("centralized settings & provider modes", () => {
+describe("centralized settings & web routing", () => {
   test("normalizeBrainSettings clamps timeouts, supports unlimited limits, and merges defaults", () => {
     const normalized = normalizeBrainSettings({
       providerMode: "web-only",
@@ -283,7 +271,6 @@ describe("centralized settings & provider modes", () => {
         maxRepairAttempts: "unlimited",
         runnerMaxTurns: "unlimited",
         requestTimeoutSec: 99999,
-        aistudioFirstEventTimeoutSec: 1,
         mcpProgressHeartbeatMs: 50,
       },
       workflow: {
@@ -294,7 +281,6 @@ describe("centralized settings & provider modes", () => {
     expect(normalized.execution.maxRepairAttempts).toBe("unlimited");
     expect(normalized.execution.runnerMaxTurns).toBe("unlimited");
     expect(normalized.execution.requestTimeoutSec).toBe(1800);
-    expect(normalized.execution.aistudioFirstEventTimeoutSec).toBe(5);
     expect(normalized.execution.mcpProgressHeartbeatMs).toBe(1000);
     expect(normalized.workflow.autoPushOnPhaseComplete).toBe(false);
     expect(normalizeLimitValue("0", 0, 2)).toBe(0);
@@ -307,12 +293,12 @@ describe("centralized settings & provider modes", () => {
       expect(loadBrainSettings(repoDir)).toEqual(DEFAULT_BRAIN_SETTINGS);
       const saved = saveBrainSettings(
         {
-          providerMode: "aistudio-only",
+          routing: { webCodeModel: "gemini-4-hydrogen" },
           execution: { maxRepairAttempts: 5, runnerMaxTurns: "unlimited" },
         },
         repoDir
       );
-      expect(saved.providerMode).toBe("aistudio-only");
+      expect(saved.providerMode).toBe("web-only");
       expect(saved.execution.maxRepairAttempts).toBe(5);
       expect(loadBrainSettings(repoDir).execution.runnerMaxTurns).toBe("unlimited");
 
@@ -323,54 +309,34 @@ describe("centralized settings & provider modes", () => {
     }
   });
 
-  test("resolveEnabledProviders & resolveComboTargets handle dual, web-only, and aistudio-only", () => {
+  test("resolveEnabledProviders & resolveComboTargets route web-only think and code models", () => {
     const webOnly = normalizeBrainSettings({ providerMode: "web-only" });
-    expect(resolveEnabledProviders(webOnly)).toEqual({ geminiWeb: true, aistudio: false });
+    expect(resolveEnabledProviders(webOnly)).toEqual({ geminiWeb: true });
     expect(resolveComboTargets(webOnly)).toEqual({
       "brain-think": ["gemini-4-neon-thinking"],
       "brain-code": ["gemini-4-hydrogen", "gemini-4-neon-thinking"],
       "brain-combo": ["gemini-4-neon-thinking"],
     });
-
-    const aiOnly = normalizeBrainSettings({ providerMode: "aistudio-only" });
-    expect(resolveEnabledProviders(aiOnly)).toEqual({ geminiWeb: false, aistudio: true });
-    expect(resolveComboTargets(aiOnly)).toEqual({
-      "brain-think": ["gemini-4-hydrogen"],
-      "brain-code": ["gemini-4-hydrogen"],
-      "brain-combo": ["gemini-4-hydrogen"],
-    });
-
-    const swappedDual = normalizeBrainSettings({
-      providerMode: "dual",
-      routing: { thinkPrimary: "aistudio", codePrimary: "gemini-web" },
-    });
-    expect(resolveEnabledProviders(swappedDual)).toEqual({ geminiWeb: true, aistudio: true });
-    expect(resolveComboTargets(swappedDual)).toEqual({
-      "brain-think": ["gemini-4-hydrogen", "gemini-4-neon-thinking"],
-      "brain-code": ["gemini-4-hydrogen", "gemini-4-hydrogen"],
-      "brain-combo": ["gemini-4-hydrogen", "gemini-4-neon-thinking"],
-    });
   });
 
-  test("computeComboRoutingState handles 1-target and 2-target modes", () => {
+  test("computeComboRoutingState handles ready and unavailable states", () => {
     const webOnly = normalizeBrainSettings({ providerMode: "web-only" });
     const webState = computeComboRoutingState(
-      { aistudioReady: false, geminiWebReady: true },
-      { brainThinkChain: ["gemini-web/gemini-4-neon-thinking"], brainCodeChain: ["gemini-web/gemini-4-neon-thinking"] },
+      { geminiWebReady: true },
+      { brainThinkChain: ["gemini-web/gemini-4-neon-thinking"], brainCodeChain: ["gemini-web/gemini-4-hydrogen"] },
       webOnly
     );
     expect(webState.brainThink.activeMode).toBe("PRIMARY");
     expect(webState.brainCode.activeMode).toBe("PRIMARY");
     expect(webState.brainCode.activeProvider).toBe("gemini-web2api-go");
 
-    const aiOnly = normalizeBrainSettings({ providerMode: "aistudio-only" });
-    const aiDownState = computeComboRoutingState(
-      { aistudioReady: false, geminiWebReady: true },
+    const downState = computeComboRoutingState(
+      { geminiWebReady: false },
       { brainThinkChain: [], brainCodeChain: [] },
-      aiOnly
+      webOnly
     );
-    expect(aiDownState.brainThink.activeMode).toBe("UNAVAILABLE");
-    expect(aiDownState.brainCode.activeMode).toBe("UNAVAILABLE");
+    expect(downState.brainThink.activeMode).toBe("UNAVAILABLE");
+    expect(downState.brainCode.activeMode).toBe("UNAVAILABLE");
   });
 
   test("brain-runner parseArgs supports unlimited max-turns and max-repair", () => {
@@ -381,17 +347,16 @@ describe("centralized settings & provider modes", () => {
 });
 
 describe("control-panel UI & mode-aware helpers", () => {
-  test("renderControlPanelHtml exposes settings controls, modes, and valid client JS", () => {
+  test("renderControlPanelHtml exposes settings controls, web-only UI, and valid client JS", () => {
     const html = renderControlPanelHtml();
     expect(html).toContain("/api/settings");
     expect(html).toContain("/api/status");
-    expect(html).toContain("web-only");
-    expect(html).toContain("aistudio-only");
-    expect(html).toContain("dual");
+    expect(html).toContain("setWebThinkModel");
+    expect(html).toContain("setWebCodeModel");
     expect(html).toContain("setRepairUnlimited");
     expect(html).toContain("setTurnsUnlimited");
     expect(html).toContain("restartBanner");
-    expect(html).toContain("Disabled by mode");
+    expect(html).not.toMatch(/aistudio/i);
 
     const scriptMatches = Array.from(html.matchAll(/<script>([\s\S]*?)<\/script>/gi));
     expect(scriptMatches.length).toBeGreaterThan(0);
