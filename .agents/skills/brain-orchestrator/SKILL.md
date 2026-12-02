@@ -28,8 +28,8 @@ Follow this strict loop on every autonomous turn (runs until `ORCHESTRATOR_STATU
 
 2. **Execute & Verify (Delegate Heavy Lifting to Brain Code)**:
    - Use `consult_brain` with `model: "brain-think"` for planning, reviews, and architectural decisions.
-   - Use `consult_brain_apply` with `model: "brain-code"`, `protocol: "auto"`, `verifyCmd`, and `maxRepairAttempts: 2` so Brain Code autonomously explores (`read_file`), patches (`apply_patch`), and verifies (`run_verify`) without consuming IDE tokens.
-   - After `consult_brain_apply` returns, inspect its compact manifest / `structuredContent` (`appliedFiles`, `rejectedPaths`, `verifyStatus`, `protocolUsed`, `toolSteps`) and run only minimal final verification if needed.
+   - Use `consult_brain_apply` with `model: "brain-code"`, `contextFiles`, `verifyCmd`, and `maxRepairAttempts: 2` so Brain Code generates `===FILE:===` / `===PATCH:===` blocks, applies them transactionally with backups, and runs verification/auto-repair without consuming IDE tokens.
+   - After `consult_brain_apply` returns, inspect its compact manifest / `structuredContent` (`appliedFiles`, `rejectedPaths`, `verifyStatus`) and run only minimal final verification if needed.
 
 3. **Write Execution Report**:
    - Write an objective, concise execution report (Status, Files Created/Modified, Verification Outputs, Deviations/Blockers) identically to both `handout.md` and `.orchestrator/HANDOUT.md`.

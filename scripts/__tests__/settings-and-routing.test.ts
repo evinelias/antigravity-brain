@@ -82,4 +82,22 @@ describe("web-only routing, restart detection, and circuit breaker", () => {
     expect(shouldTripRepairCircuitBreaker(-1)).toBe(true);
     expect(shouldTripRepairCircuitBreaker(1)).toBe(false);
   });
+
+  test("Phase 32: normalizeBrainSettings ignores legacy Brain 2.0 keys cleanly", () => {
+    const loaded = normalizeBrainSettings({
+      providerMode: "web-only",
+      workflow: {
+        autoPushOnPhaseComplete: false,
+        toolCallingMode: "auto",
+        maxToolSteps: 20,
+        maxToolCalls: 40,
+      },
+      security: {
+        allowedWorkspaces: ["C:/repo"],
+        verificationProfiles: { tests: ["bun", "test"] },
+      },
+    });
+    expect(loaded.workflow).toEqual({ autoPushOnPhaseComplete: false });
+    expect(loaded.security).toEqual({ allowedWorkspaces: ["C:/repo"] });
+  });
 });

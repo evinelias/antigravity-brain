@@ -525,27 +525,6 @@ export function renderControlPanelHtml(): string {
             <small>Automatically push clean verified phase commits on or before consulting.</small>
           </div>
           <div class="field">
-            <label for="setToolCallingMode">Tool-Calling Protocol (Brain 2.0)</label>
-            <select id="setToolCallingMode">
-              <option value="legacy">Legacy (===FILE/PATCH=== blocks)</option>
-              <option value="auto">Auto (Native tool_calls + fallback)</option>
-              <option value="native">Native (OpenAI tool_calls only)</option>
-            </select>
-            <small>Controls how consult_brain_apply interacts with Brain Code.</small>
-          </div>
-          <div class="field">
-            <label for="setMaxToolSteps">Max Tool Steps (1-50)</label>
-            <input id="setMaxToolSteps" type="number" min="1" max="50" step="1" />
-          </div>
-          <div class="field">
-            <label for="setToolCallingReasoningEffort">Tool-Calling Reasoning Effort</label>
-            <select id="setToolCallingReasoningEffort">
-              <option value="low">Low (fastest)</option>
-              <option value="medium">Medium (recommended)</option>
-              <option value="high">High (slowest)</option>
-            </select>
-          </div>
-          <div class="field">
             <label for="setAllowedWorkspaces">Allowed Workspaces (one path per line)</label>
             <textarea id="setAllowedWorkspaces" rows="3" placeholder="Leave empty to restrict MCP to current repo root only"></textarea>
             <small>Additional workspace roots permitted for MCP tools. Empty = current repo root only.</small>
@@ -696,9 +675,6 @@ export function renderControlPanelHtml(): string {
     if (el('setRequestTimeout')) el('setRequestTimeout').value = String(ex.requestTimeoutSec !== undefined ? ex.requestTimeoutSec : 300);
     if (el('setHeartbeatMs')) el('setHeartbeatMs').value = String(ex.mcpProgressHeartbeatMs !== undefined ? ex.mcpProgressHeartbeatMs : 5000);
     if (el('setAutoPush')) el('setAutoPush').checked = wf.autoPushOnPhaseComplete !== false;
-    if (el('setToolCallingMode')) el('setToolCallingMode').value = wf.toolCallingMode || 'legacy';
-    if (el('setMaxToolSteps')) el('setMaxToolSteps').value = String(wf.maxToolSteps !== undefined ? wf.maxToolSteps : 16);
-    if (el('setToolCallingReasoningEffort')) el('setToolCallingReasoningEffort').value = wf.toolCallingReasoningEffort || 'medium';
     var sec = s.security || {};
     if (el('setAllowedWorkspaces')) {
       el('setAllowedWorkspaces').value = Array.isArray(sec.allowedWorkspaces) ? sec.allowedWorkspaces.join('\\n') : '';
@@ -745,9 +721,6 @@ export function renderControlPanelHtml(): string {
         },
         workflow: {
           autoPushOnPhaseComplete: Boolean(el('setAutoPush').checked),
-          toolCallingMode: el('setToolCallingMode') ? el('setToolCallingMode').value : 'legacy',
-          maxToolSteps: el('setMaxToolSteps') ? Number(el('setMaxToolSteps').value) : 16,
-          toolCallingReasoningEffort: el('setToolCallingReasoningEffort') ? el('setToolCallingReasoningEffort').value : 'medium',
         },
         security: {
           allowedWorkspaces: (el('setAllowedWorkspaces') ? el('setAllowedWorkspaces').value : '')

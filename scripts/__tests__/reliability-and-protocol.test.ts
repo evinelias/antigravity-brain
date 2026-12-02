@@ -10,7 +10,6 @@ import {
 } from "../brain-runner.ts";
 import { renderControlPanelHtml } from "../control-panel-ui.ts";
 import { loadBrainSettings, normalizeBrainSettings, saveBrainSettings } from "../lib/settings.ts";
-import { BRAIN_OPENAI_TOOLS, normalizeModelToolResponse } from "../lib/tool-protocol.ts";
 
 const tempDirs: string[] = [];
 
@@ -159,56 +158,5 @@ describe("Phase 27 (C.11): allowedWorkspaces settings & Control Panel UI", () =>
     for (const m of scriptMatches) {
       expect(() => new Function(m[1])).not.toThrow();
     }
-  });
-});
-
-describe("Phase 27: Brain 2.0 OpenAI tool-calling protocol PoC", () => {
-  test("normalizes native tool_calls, streamed delta.tool_calls, and fallback ===TOOL_CALL:=== envelope", () => {
-    expect(BRAIN_OPENAI_TOOLS.map((t) => t.function.name)).toEqual([
-      "read_file",
-      "apply_patch",
-      "run_verify",
-      "list_directory",
-      "search_code",
-    ]);
-
-    const native = normalizeModelToolResponse({
-      message: {
-        content: null,
-        tool_calls: [{ id: "call_1", function: { name: "read_file", arguments: '{"path":"package.json"}' } }],
-      },
-    });
-    expect(native.mode).toBe("native");
-    expect(native.toolCalls).toEqual([{ id: "call_1", name: "read_file", arguments: { path: "package.json" } }]);
-
-    const streamed = normalizeModelToolResponse({
-      streamChunks: [
-        { delta: { tool_calls: [{ index: 0, id: "call_s1", function: { name: "run_", arguments: '{"prof' } }] } },
-        { delta: { tool_calls: [{ index: 0, function: { name: "verify", arguments: 'ile":"tests"}' } }] } },
-      ],
-    });
-    expect(streamed.mode).toBe("native");
-    expect(streamed.toolCalls).toEqual([{ id: "call_s1", name: "run_verify", arguments: { profile: "tests" } }]);
-
-    const fallback = normalizeModelToolResponse({
-      message: {
-        content: 'Thinking...\n===TOOL_CALL:===\n{"name":"apply_patch","arguments":{"path":"a.ts","search":"x","replace":"y"}}\n===END_TOOL_CALL===',
-      },
-    });
-    expect(fallback.mode).toBe("fallback");
-    expect(fallback.toolCalls).toHaveLength(1);
-    expect(fallback.toolCalls[0].name).toBe("apply_patch");
-
-    expect(() =>
-      normalizeModelToolResponse({
-        message: { tool_calls: [{ id: "bad1", function: { name: "rm_rf", arguments: "{}" } }] },
-      })
-    ).toThrow(/Unknown tool name/);
-
-    expect(() =>
-      normalizeModelToolResponse({
-        message: { tool_calls: [{ id: "bad2", function: { name: "read_file", arguments: "{}" } }] },
-      })
-    ).toThrow(/Invalid arguments/);
   });
 });
