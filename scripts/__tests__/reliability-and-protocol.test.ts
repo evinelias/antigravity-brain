@@ -4,6 +4,7 @@ import path from "node:path";
 import {
   buildApplyStructuredContent,
   createSseDeltaParser,
+  getRemainingRepairBudgetMs,
   isRepairTimeBudgetExceeded,
   parseSseStream,
   runVerifyCommandAsync,
@@ -208,6 +209,8 @@ describe("Phase 44: async verifyCmd & cumulative repair time budget", () => {
     expect(isRepairTimeBudgetExceeded(1000, 2000, 1000)).toBe(true);
     expect(isRepairTimeBudgetExceeded(1000, 2500, 1000)).toBe(true);
     expect(isRepairTimeBudgetExceeded(1000, 2500, 0)).toBe(false);
+    expect(getRemainingRepairBudgetMs(1000, 1400, 1000)).toBe(600);
+    expect(getRemainingRepairBudgetMs(1000, 2500, 1000)).toBe(0);
 
     const sc = buildApplyStructuredContent({
       parsedStatus: "NEED_HUMAN",

@@ -9,6 +9,8 @@
 # Orchestrator History & Logs
 .orchestrator/history/*
 !.orchestrator/history/.gitkeep
+.orchestrator/runner-state.json
+.orchestrator/runner.lock
 
 # Dependencies & Build Artifacts
 node_modules/

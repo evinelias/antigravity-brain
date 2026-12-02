@@ -15,6 +15,36 @@ import { loadBrainSettings, normalizeLimitValue, type BrainSettings, type LimitV
 
 export const DEFAULT_MAX_TURNS = 10;
 
+export const RUNNER_EXIT_CODES = {
+  DONE: 0,
+  ERROR: 1,
+  NEED_HUMAN: 2,
+  CANCELLED: 3,
+  BUDGET_EXHAUSTED: 4,
+} as const;
+
+export function resolveRunnerExitCode(result: { status?: string; stopReason?: string }): number {
+  const status = (result.status ?? "").toLowerCase();
+  const reason = (result.stopReason ?? "").toLowerCase();
+  if (status === "done") return RUNNER_EXIT_CODES.DONE;
+  if (status === "need_human" || status === "human") return RUNNER_EXIT_CODES.NEED_HUMAN;
+  if (status === "cancelled") return RUNNER_EXIT_CODES.CANCELLED;
+  if (
+    reason === "max_turns_reached" ||
+    reason === "repair_time_budget_exhausted" ||
+    reason === "repair_circuit_breaker" ||
+    reason === "budget_exhausted"
+  ) {
+    return RUNNER_EXIT_CODES.BUDGET_EXHAUSTED;
+  }
+  if (status === "stopped") {
+    return reason === "runner.stop" || reason === "sigint" || reason === "sigterm"
+      ? RUNNER_EXIT_CODES.CANCELLED
+      : RUNNER_EXIT_CODES.BUDGET_EXHAUSTED;
+  }
+  return RUNNER_EXIT_CODES.ERROR;
+}
+
 export interface RunnerConfig {
   workspace: string;
   goal?: string;
@@ -24,12 +54,16 @@ export interface RunnerConfig {
   thinkModel: string;
   codeModel: string;
   dryRun: boolean;
+  resume: boolean;
 }
 
-interface RunnerState {
-  status: "starting" | "running" | "done" | "need_human" | "stopped" | "error";
+export interface RunnerState {
+  version: 1;
+  runId: string;
+  status: "starting" | "running" | "done" | "need_human" | "stopped" | "cancelled" | "error";
   pid: number;
   turn: number;
+  maxTurns?: LimitValue;
   phase: string;
   lastOrchestratorStatus?: string;
   stopReason?: string;
@@ -38,6 +72,141 @@ interface RunnerState {
   startedAt: string;
   updatedAt: string;
   lastError?: string;
+}
+
+export interface RunnerLockMetadata {
+  pid: number;
+  runId: string;
+  workspace: string;
+  startedAt: string;
+}
+
+export function defaultIsPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    return code === "EPERM";
+  }
+}
+
+export function saveRunnerStateAtomic(statePath: string, state: RunnerState): void {
+  fs.mkdirSync(path.dirname(statePath), { recursive: true });
+  const tmpPath = `${statePath}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+  const payload = redactSecrets(JSON.stringify(state, null, 2));
+  try {
+    fs.writeFileSync(tmpPath, payload, "utf8");
+    fs.renameSync(tmpPath, statePath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // Ignore cleanup error
+    }
+    throw err;
+  }
+}
+
+export function loadRunnerState(statePath: string, expectedWorkspace: string): RunnerState | null {
+  if (!fs.existsSync(statePath)) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(fs.readFileSync(statePath, "utf8"));
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(`Corrupt runner-state.json at ${statePath}: ${msg}`);
+  }
+  if (!parsed || typeof parsed !== "object") {
+    throw new Error(`Invalid runner-state.json structure at ${statePath}`);
+  }
+  const obj = parsed as Partial<RunnerState>;
+  if (typeof obj.workspace !== "string" || typeof obj.turn !== "number" || !Number.isFinite(obj.turn)) {
+    throw new Error(`Incomplete runner-state.json fields at ${statePath}`);
+  }
+  const expectedResolved = path.resolve(expectedWorkspace);
+  const actualResolved = path.resolve(obj.workspace);
+  const sameWorkspace =
+    process.platform === "win32"
+      ? expectedResolved.toLowerCase() === actualResolved.toLowerCase()
+      : expectedResolved === actualResolved;
+  if (!sameWorkspace) {
+    throw new Error(
+      `Workspace mismatch in runner-state.json: expected '${expectedResolved}', got '${actualResolved}'`
+    );
+  }
+  return obj as RunnerState;
+}
+
+export function acquireRunnerLock(
+  lockPath: string,
+  metadata: RunnerLockMetadata,
+  opts?: { isPidAlive?: (pid: number) => boolean; staleGraceMs?: number }
+): void {
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  const isAlive = opts?.isPidAlive ?? defaultIsPidAlive;
+  const staleGraceMs = opts?.staleGraceMs ?? 5000;
+
+  const tryCreate = () => {
+    const fd = fs.openSync(lockPath, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600);
+    try {
+      fs.writeFileSync(fd, JSON.stringify(metadata, null, 2), "utf8");
+    } finally {
+      fs.closeSync(fd);
+    }
+  };
+
+  try {
+    tryCreate();
+    return;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") {
+      throw err;
+    }
+  }
+
+  let existing: Partial<RunnerLockMetadata> | null = null;
+  let lockStatMtimeMs = Date.now();
+  try {
+    lockStatMtimeMs = fs.statSync(lockPath).mtimeMs;
+    existing = JSON.parse(fs.readFileSync(lockPath, "utf8")) as Partial<RunnerLockMetadata>;
+  } catch {
+    existing = null;
+  }
+
+  if (existing && typeof existing.pid === "number" && existing.pid > 0) {
+    if (isAlive(existing.pid)) {
+      throw new Error(
+        `Active runner lock held by PID ${existing.pid} (runId: ${existing.runId ?? "unknown"}) at ${lockPath}`
+      );
+    }
+  } else if (Date.now() - lockStatMtimeMs < staleGraceMs) {
+    throw new Error(`Runner lock at ${lockPath} is unreadable/uninitialized within grace window`);
+  }
+
+  try {
+    fs.unlinkSync(lockPath);
+  } catch (unlinkErr) {
+    if ((unlinkErr as NodeJS.ErrnoException)?.code !== "ENOENT") {
+      throw unlinkErr;
+    }
+  }
+  tryCreate();
+}
+
+export function releaseRunnerLock(lockPath: string, ownerRunId: string): void {
+  try {
+    if (!fs.existsSync(lockPath)) return;
+    const raw = fs.readFileSync(lockPath, "utf8");
+    const parsed = JSON.parse(raw) as Partial<RunnerLockMetadata>;
+    if (parsed?.runId === ownerRunId) {
+      fs.unlinkSync(lockPath);
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return;
+    // Do not unlink lock if unreadable or owned by another process
+  }
 }
 
 interface ParsedConsultResult {
@@ -65,6 +234,7 @@ export function parseArgs(argv: string[], settingsOverride?: BrainSettings): Run
     thinkModel: "brain-think",
     codeModel: "brain-code",
     dryRun: false,
+    resume: false,
   };
 
   for (let i = 0; i < argv.length; i++) {
@@ -101,9 +271,10 @@ export function parseArgs(argv: string[], settingsOverride?: BrainSettings): Run
     } else if (arg === "--thinkModel" || arg === "--think-model") cfg.thinkModel = next();
     else if (arg === "--codeModel" || arg === "--code-model") cfg.codeModel = next();
     else if (arg === "--dryRun" || arg === "--dry-run") cfg.dryRun = true;
+    else if (arg === "--resume") cfg.resume = true;
     else if (arg === "--help" || arg === "-h") {
       console.log(
-        `Usage: bun run scripts/brain-runner.ts [--workspace <dir>] [--goal <text>] [--verify <cmd>] [--maxTurns <n|unlimited> (default: ${DEFAULT_MAX_TURNS})] [--maxRepair <n|unlimited>] [--thinkModel <id>] [--codeModel <id>] [--dryRun]`
+        `Usage: bun run scripts/brain-runner.ts [--workspace <dir>] [--goal <text>] [--verify <cmd>] [--maxTurns <n|unlimited> (default: ${DEFAULT_MAX_TURNS})] [--maxRepair <n|unlimited>] [--thinkModel <id>] [--codeModel <id>] [--resume] [--dryRun]`
       );
       process.exit(0);
     }
@@ -565,6 +736,8 @@ export async function runHeadlessLoop(
     log?: (msg: string) => void;
     persistState?: (patch: Partial<RunnerState>) => void;
     requireReview?: boolean;
+    startTurn?: number;
+    isCancelled?: () => boolean;
   }
 ): Promise<number> {
   const logFn = hooks?.log ?? ((msg: string) => console.log(`[runner] ${msg}`));
@@ -573,12 +746,18 @@ export async function runHeadlessLoop(
     hooks?.requireReview ??
     loadBrainSettings(path.resolve(import.meta.dir, "..")).review.enabled;
 
+  const startTurn = Math.max(1, Math.floor(hooks?.startTurn ?? 1));
   const turnLimit = cfg.maxTurns === "unlimited" ? Number.POSITIVE_INFINITY : cfg.maxTurns;
-  for (let turn = 1; turn <= turnLimit; turn++) {
+  for (let turn = startTurn; turn <= turnLimit; turn++) {
+    if (hooks?.isCancelled?.()) {
+      logFn("Cancellation requested; exiting.");
+      persistFn({ status: "cancelled", turn, phase: "cancelled", stopReason: "SIGINT" });
+      return RUNNER_EXIT_CODES.CANCELLED;
+    }
     if (checkAndClearStopFlag(cfg.workspace)) {
       logFn("Stop flag detected (.orchestrator/runner.stop); exiting.");
       persistFn({ status: "stopped", turn, phase: "stopped", stopReason: "runner.stop" });
-      return 0;
+      return RUNNER_EXIT_CODES.CANCELLED;
     }
 
     persistFn({ status: "running", turn, phase: "think" });
@@ -648,18 +827,24 @@ export async function runHeadlessLoop(
           continue;
         }
       }
-      const exitCode = parsed.status === "DONE" ? 0 : parsed.status === "NEED_HUMAN" ? 2 : 1;
+      const finalStatus =
+        parsed.status === "DONE" ? "done" : parsed.status === "NEED_HUMAN" ? "need_human" : "error";
       persistFn({
-        status: parsed.status === "DONE" ? "done" : parsed.status === "NEED_HUMAN" ? "need_human" : "error",
+        status: finalStatus,
         phase: "halted",
       });
-      return exitCode;
+      return resolveRunnerExitCode({ status: finalStatus, stopReason: parsed.stopReason });
     }
 
+    if (hooks?.isCancelled?.()) {
+      logFn("Cancellation requested before apply phase; exiting.");
+      persistFn({ status: "cancelled", turn, phase: "cancelled", stopReason: "SIGINT" });
+      return RUNNER_EXIT_CODES.CANCELLED;
+    }
     if (checkAndClearStopFlag(cfg.workspace)) {
       logFn("Stop flag detected before apply phase; exiting.");
       persistFn({ status: "stopped", turn, phase: "stopped", stopReason: "runner.stop" });
-      return 0;
+      return RUNNER_EXIT_CODES.CANCELLED;
     }
 
     persistFn({ phase: "code-apply" });
@@ -750,21 +935,28 @@ export async function runHeadlessLoop(
           continue;
         }
       }
+      const termStatus = isCleanDone
+        ? "done"
+        : applyParsed.needHuman
+        ? "need_human"
+        : isIntentionalStop
+        ? "stopped"
+        : "error";
       logFn(`Halting loop after Turn ${turn} [apply] (${applyParsed.haltReason}): ${firstLine}`);
       persistFn({
-        status: isCleanDone ? "done" : applyParsed.needHuman ? "need_human" : isIntentionalStop ? "stopped" : "error",
+        status: termStatus,
         phase: "apply-halted",
         lastOrchestratorStatus: applyParsed.parsedStatus,
         stopReason: applyParsed.haltReason,
         lastError: isCleanDone || applyParsed.needHuman || isIntentionalStop ? undefined : redactSecrets(firstLine),
       });
-      return isCleanDone ? 0 : applyParsed.needHuman ? 2 : 1;
+      return resolveRunnerExitCode({ status: termStatus, stopReason: applyParsed.haltReason });
     }
   }
 
   logFn(`Reached maxTurns (${cfg.maxTurns}); stopping.`);
   persistFn({ status: "stopped", phase: "max-turns", stopReason: "MAX_TURNS_REACHED" });
-  return 0;
+  return RUNNER_EXIT_CODES.BUDGET_EXHAUSTED;
 }
 
 async function main() {
@@ -807,22 +999,58 @@ async function main() {
 
   const orchDir = ensureOrchestratorWorkspace(cfg.workspace);
   const statePath = path.join(orchDir, "runner-state.json");
+  const lockPath = path.join(orchDir, "runner.lock");
   const logPath = path.join(orchDir, "history", "runner.log");
+  const runId = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+  let startTurn = 1;
+  let priorStartedAt = new Date().toISOString();
+  if (cfg.resume) {
+    try {
+      const prior = loadRunnerState(statePath, cfg.workspace);
+      if (prior && prior.turn >= 1 && prior.status !== "done") {
+        startTurn = prior.turn + 1;
+        priorStartedAt = prior.startedAt || priorStartedAt;
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      console.error(`[brain-runner] Cannot resume: ${message}`);
+      process.exitCode = RUNNER_EXIT_CODES.ERROR;
+      return;
+    }
+  }
+
+  try {
+    acquireRunnerLock(lockPath, {
+      pid: process.pid,
+      runId,
+      workspace: cfg.workspace,
+      startedAt: new Date().toISOString(),
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error(`[brain-runner] Lock error: ${message}`);
+    process.exitCode = RUNNER_EXIT_CODES.ERROR;
+    return;
+  }
 
   const state: RunnerState = {
+    version: 1,
+    runId,
     status: "starting",
     pid: process.pid,
-    turn: 0,
+    turn: Math.max(0, startTurn - 1),
+    maxTurns: cfg.maxTurns,
     phase: "init",
     workspace: cfg.workspace,
     verifyCmd: cfg.verifyCmd,
-    startedAt: new Date().toISOString(),
+    startedAt: priorStartedAt,
     updatedAt: new Date().toISOString(),
   };
 
   const persistState = (patch: Partial<RunnerState>) => {
     Object.assign(state, patch, { updatedAt: new Date().toISOString() });
-    fs.writeFileSync(statePath, redactSecrets(JSON.stringify(state, null, 2)), "utf8");
+    saveRunnerStateAtomic(statePath, state);
   };
 
   const log = (msg: string) => {
@@ -844,16 +1072,19 @@ async function main() {
   const client = new Client({ name: "brain-runner", version: "1.0.0" }, { capabilities: {} });
 
   let shuttingDown = false;
+  const onSigInt = () => void shutdown("SIGINT");
+  const onSigTerm = () => void shutdown("SIGTERM");
   const shutdown = async (signal: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
     log(`Received ${signal}; stopping cleanly...`);
-    persistState({ status: "stopped", phase: "signal", stopReason: signal });
+    persistState({ status: "cancelled", phase: "signal", stopReason: signal });
+    releaseRunnerLock(lockPath, runId);
     try { await client.close(); } catch {}
-    process.exit(0);
+    process.exitCode = RUNNER_EXIT_CODES.CANCELLED;
   };
-  process.on("SIGINT", () => void shutdown("SIGINT"));
-  process.on("SIGTERM", () => void shutdown("SIGTERM"));
+  process.on("SIGINT", onSigInt);
+  process.on("SIGTERM", onSigTerm);
 
   try {
     persistState({ status: "running", phase: "mcp-connect" });
@@ -867,14 +1098,22 @@ async function main() {
     });
     log(`Brain status ready: ${extractTextContent(statusRes).split(/\r?\n/)[0] ?? "ok"}`);
 
-    const exitCode = await runHeadlessLoop(cfg, client, schemaMap, { log, persistState });
+    const exitCode = await runHeadlessLoop(cfg, client, schemaMap, {
+      log,
+      persistState,
+      startTurn,
+      isCancelled: () => shuttingDown,
+    });
     process.exitCode = exitCode;
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     log(`Fatal error: ${message}`);
     persistState({ status: "error", phase: "error", lastError: redactSecrets(message) });
-    process.exitCode = 1;
+    process.exitCode = RUNNER_EXIT_CODES.ERROR;
   } finally {
+    process.off("SIGINT", onSigInt);
+    process.off("SIGTERM", onSigTerm);
+    releaseRunnerLock(lockPath, runId);
     try { await client.close(); } catch {}
     try { await transport.close(); } catch {}
   }

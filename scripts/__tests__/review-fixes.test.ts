@@ -313,7 +313,7 @@ describe("Phase 24: fail-safe status, shouldStop, and unverified verifyCmd handl
 
     const cfg = parseRunnerArgs(["--workspace", ws, "--max-turns", "5"]);
     const exitCode = await runHeadlessLoop(cfg, mockClient, new Map(), { log: () => {} });
-    expect(exitCode).toBe(1);
+    expect(exitCode).toBe(4);
     expect(thinkCalls).toBe(1);
   });
 
@@ -435,7 +435,7 @@ describe("Phase 25: text-only DONE halting & max_turns_reached stopped state", (
       log: () => {},
       persistState: (p) => states.push({ status: p.status, stopReason: p.stopReason }),
     });
-    expect(exitCode).toBe(1);
+    expect(exitCode).toBe(4);
     expect(states[states.length - 1]).toEqual({ status: "stopped", stopReason: "max_turns_reached" });
   });
 

@@ -746,6 +746,15 @@ export function isRepairTimeBudgetExceeded(
   return nowMs - startedAtMs >= budgetMs;
 }
 
+export function getRemainingRepairBudgetMs(
+  startedAtMs: number,
+  nowMs: number,
+  budgetMs: number
+): number {
+  if (!Number.isFinite(budgetMs) || budgetMs <= 0) return Number.POSITIVE_INFINITY;
+  return Math.max(0, budgetMs - Math.max(0, nowMs - startedAtMs));
+}
+
 export interface AsyncVerifyResult {
   ok: boolean;
   exitCode: number | null;
@@ -1847,7 +1856,16 @@ server.registerTool(
       const repairBudgetMs = brainSettings.workflow.maxRepairDurationSec * 1000;
 
       for (let attempt = 0; attempt <= maxRepairs; attempt++) {
-        const res = await runVerifyCommandAsync(verifyCmd, targetRoot);
+        if (attempt > 0 && isRepairTimeBudgetExceeded(repairStartedAtMs, Date.now(), repairBudgetMs)) {
+          repairTimeBudgetExhausted = true;
+          verifyOutput = `${verifyOutput}\n[repair-budget] Cumulative repair time budget (${brainSettings.workflow.maxRepairDurationSec}s) exhausted before verification; stopping repair loop.`.trim();
+          break;
+        }
+        const verifyTimeoutMs =
+          attempt > 0
+            ? Math.min(60_000, Math.max(100, getRemainingRepairBudgetMs(repairStartedAtMs, Date.now(), repairBudgetMs)))
+            : 60_000;
+        const res = await runVerifyCommandAsync(verifyCmd, targetRoot, { timeoutMs: verifyTimeoutMs });
         if (res.ok) {
           verifyStatus = "PASS";
           break;
@@ -1888,6 +1906,10 @@ server.registerTool(
               "Fix the issue using ===PATCH:=== or ===FILE:=== blocks.",
             ].join("\n\n");
 
+            const repairTimeoutMs = Math.min(
+              timeoutMs,
+              Math.max(1000, getRemainingRepairBudgetMs(repairStartedAtMs, Date.now(), repairBudgetMs))
+            );
             const repairStream = await streamOmniRouteCompletion({
               baseUrl,
               apiKey: rawKey,
@@ -1896,10 +1918,15 @@ server.registerTool(
                 { role: "system", content: APPLY_SYSTEM_PROMPT },
                 { role: "user", content: repairPrompt },
               ],
-              timeoutMs,
+              timeoutMs: repairTimeoutMs,
               heartbeatMs: brainSettings.execution.mcpProgressHeartbeatMs,
               extra: extra as McpExtraContext,
             });
+            if (isRepairTimeBudgetExceeded(repairStartedAtMs, Date.now(), repairBudgetMs)) {
+              repairTimeBudgetExhausted = true;
+              verifyOutput = `${verifyOutput}\n[repair-budget] Cumulative repair time budget (${brainSettings.workflow.maxRepairDurationSec}s) exceeded after repair generation; skipping disk writes.`.trim();
+              break;
+            }
             parsedStatus = parseOrchestratorStatus(repairStream.text);
             guardrail = evaluateStopGuardrail(parsedStatus, turn, maxTurns);
             if (parsedStatus === "INVALID_OR_MISSING") {
