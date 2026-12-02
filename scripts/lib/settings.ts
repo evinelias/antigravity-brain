@@ -23,6 +23,9 @@ export interface BrainSettings {
   workflow: {
     autoPushOnPhaseComplete: boolean;
   };
+  security: {
+    allowedWorkspaces: string[];
+  };
 }
 
 export type DeepPartial<T> = {
@@ -46,6 +49,9 @@ export const DEFAULT_BRAIN_SETTINGS: BrainSettings = {
   },
   workflow: {
     autoPushOnPhaseComplete: true,
+  },
+  security: {
+    allowedWorkspaces: [],
   },
 };
 
@@ -109,6 +115,17 @@ export function normalizeBrainSettings(input: unknown): BrainSettings {
   const rawRouting = (raw.routing && typeof raw.routing === "object" ? raw.routing : {}) as Record<string, unknown>;
   const rawExec = (raw.execution && typeof raw.execution === "object" ? raw.execution : {}) as Record<string, unknown>;
   const rawWorkflow = (raw.workflow && typeof raw.workflow === "object" ? raw.workflow : {}) as Record<string, unknown>;
+  const rawSecurity = (raw.security && typeof raw.security === "object" ? raw.security : {}) as Record<string, unknown>;
+  const allowedWorkspaces = Array.isArray(rawSecurity.allowedWorkspaces)
+    ? Array.from(
+        new Set(
+          rawSecurity.allowedWorkspaces
+            .filter((x): x is string => typeof x === "string")
+            .map((x) => x.trim())
+            .filter((x) => x.length > 0)
+        )
+      )
+    : [...DEFAULT_BRAIN_SETTINGS.security.allowedWorkspaces];
 
   return {
     providerMode: normalizeProviderMode(raw.providerMode),
@@ -154,6 +171,9 @@ export function normalizeBrainSettings(input: unknown): BrainSettings {
           ? rawWorkflow.autoPushOnPhaseComplete
           : DEFAULT_BRAIN_SETTINGS.workflow.autoPushOnPhaseComplete,
     },
+    security: {
+      allowedWorkspaces,
+    },
   };
 }
 
@@ -184,6 +204,7 @@ export function saveBrainSettings(
     routing: { ...current.routing, ...(patch.routing ?? {}) },
     execution: { ...current.execution, ...(patch.execution ?? {}) },
     workflow: { ...current.workflow, ...(patch.workflow ?? {}) },
+    security: { ...current.security, ...(patch.security ?? {}) },
   };
   const normalized = normalizeBrainSettings(mergedInput);
 

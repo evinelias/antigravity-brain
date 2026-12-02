@@ -1,7 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
@@ -81,14 +81,181 @@ function errorResult(message: string) {
   };
 }
 
+export function resolveApprovedWorkspaceRoot(
+  requestedRoot?: string,
+  options?: { defaultRoot?: string; envAllowed?: string; settingsAllowed?: string[] }
+): string {
+  const defaultRaw = path.resolve(options?.defaultRoot ?? WORKSPACE_ROOT);
+  const canonicalDefault = existsSync(defaultRaw) ? realpathSync(defaultRaw) : defaultRaw;
+
+  const envRaw = options?.envAllowed ?? process.env.BRAIN_ALLOWED_WORKSPACES ?? "";
+  const envEntries = envRaw
+    .split(path.delimiter)
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+  const settingsEntries =
+    options?.settingsAllowed ?? loadBrainSettings(BRAIN_HOME).security.allowedWorkspaces;
+
+  const approvedRoots: string[] = [canonicalDefault];
+  for (const entry of [...envEntries, ...settingsEntries]) {
+    const resolved = path.resolve(entry);
+    if (existsSync(resolved)) {
+      try {
+        const real = realpathSync(resolved);
+        if (statSync(real).isDirectory() && !approvedRoots.includes(real)) {
+          approvedRoots.push(real);
+        }
+      } catch {
+        // Ignore unreadable allowlist entries
+      }
+    }
+  }
+
+  const candidateRaw = requestedRoot?.trim()
+    ? path.resolve(canonicalDefault, requestedRoot.trim())
+    : canonicalDefault;
+  if (!existsSync(candidateRaw)) {
+    throw new Error(`Workspace root does not exist: ${candidateRaw}`);
+  }
+  const canonicalCandidate = realpathSync(candidateRaw);
+  if (!statSync(canonicalCandidate).isDirectory()) {
+    throw new Error(`Workspace root is not a directory: ${canonicalCandidate}`);
+  }
+
+  const isAllowed = approvedRoots.some((root) => {
+    if (canonicalCandidate === root) return true;
+    const rel = path.relative(root, canonicalCandidate);
+    return Boolean(rel) && !rel.startsWith("..") && !path.isAbsolute(rel);
+  });
+  if (!isAllowed) {
+    throw new Error(`Workspace root not in approved allowlist: ${canonicalCandidate}`);
+  }
+  return canonicalCandidate;
+}
+
+export function resolveSafeOrchestratorPath(workspaceRoot: string, relPath: string): string {
+  const absRoot = existsSync(path.resolve(workspaceRoot))
+    ? realpathSync(path.resolve(workspaceRoot))
+    : path.resolve(workspaceRoot);
+  const trimmed = relPath.trim();
+  if (!trimmed || trimmed.includes("\0") || path.isAbsolute(trimmed) || /^[A-Za-z]:/.test(trimmed)) {
+    throw new Error(`Invalid orchestrator path: ${relPath}`);
+  }
+  const absTarget = path.resolve(absRoot, trimmed);
+  const relFromRoot = path.relative(absRoot, absTarget);
+  if (!relFromRoot || relFromRoot.startsWith("..") || path.isAbsolute(relFromRoot)) {
+    throw new Error(`Orchestrator path escapes workspace root: ${relPath}`);
+  }
+  const canonicalTarget = canonicalizeWithNearestAncestor(absTarget);
+  if (!isWithinCanonicalRoot(absRoot, canonicalTarget)) {
+    throw new Error(`Orchestrator symlink escapes workspace root: ${relPath}`);
+  }
+  return canonicalTarget;
+}
+
+export function resolveSafeWorkspaceReadPath(workspaceRoot: string, relPath: string): string {
+  const trimmed = relPath.trim();
+  if (!trimmed) throw new Error("Empty read path.");
+  if (trimmed.includes("\0")) throw new Error(`Null byte in path: ${trimmed}`);
+  if (trimmed.startsWith("\\\\") || trimmed.startsWith("//")) {
+    throw new Error(`UNC path not allowed: ${trimmed}`);
+  }
+  if (/^[A-Za-z]:/.test(trimmed) || path.isAbsolute(trimmed)) {
+    throw new Error(`Absolute path not allowed: ${trimmed}`);
+  }
+  const absRoot = existsSync(path.resolve(workspaceRoot))
+    ? realpathSync(path.resolve(workspaceRoot))
+    : path.resolve(workspaceRoot);
+  const absTarget = path.resolve(absRoot, trimmed);
+  const relFromRoot = path.relative(absRoot, absTarget);
+  if (!relFromRoot || relFromRoot.startsWith("..") || path.isAbsolute(relFromRoot)) {
+    throw new Error(`Read path escapes workspace root: ${trimmed}`);
+  }
+  const canonicalTarget = canonicalizeWithNearestAncestor(absTarget);
+  if (!isWithinCanonicalRoot(absRoot, canonicalTarget)) {
+    throw new Error(`Read symlink escapes workspace root: ${trimmed}`);
+  }
+  const relNorm = normalizeRelPosix(path.relative(absRoot, canonicalTarget));
+  const baseName = relNorm.split("/").pop() || "";
+  if (
+    READ_BLOCKED_PREFIXES.some((prefix) => relNorm === prefix || relNorm.startsWith(`${prefix}/`)) ||
+    baseName === ".env" ||
+    baseName.startsWith(".env.")
+  ) {
+    throw new Error(`Sensitive path blocked from reading: ${relNorm}`);
+  }
+  return canonicalTarget;
+}
+
+export function parseVerifyCommandArgv(cmd: string): string[] {
+  const trimmed = cmd.trim();
+  if (!trimmed) {
+    throw new Error("Empty verification command.");
+  }
+  if (/[\r\n]/.test(trimmed)) {
+    throw new Error("Newlines are not permitted in verifyCmd.");
+  }
+
+  const args: string[] = [];
+  let current = "";
+  let quote: "'" | '"' | null = null;
+  let tokenStarted = false;
+
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      tokenStarted = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (tokenStarted) {
+        args.push(current);
+        current = "";
+        tokenStarted = false;
+      }
+      continue;
+    }
+    if (ch === ";" || ch === "&" || ch === "|" || ch === "<" || ch === ">" || ch === "`") {
+      throw new Error(`Disallowed shell metacharacter '${ch}' in verifyCmd.`);
+    }
+    if (ch === "$" && trimmed[i + 1] === "(") {
+      throw new Error("Disallowed command substitution '$()' in verifyCmd.");
+    }
+    current += ch;
+    tokenStarted = true;
+  }
+
+  if (quote) {
+    throw new Error("Unclosed quote in verifyCmd.");
+  }
+  if (tokenStarted) {
+    args.push(current);
+  }
+  if (args.length === 0) {
+    throw new Error("Empty verification command.");
+  }
+  return args;
+}
+
 export async function ensureOrchestratorWorkspace(workspaceRoot = process.cwd()): Promise<{
   workspaceRoot: string;
   orchestratorDir: string;
   bootstrappedFiles: string[];
 }> {
-  const root = path.resolve(workspaceRoot);
-  const orchestratorDir = path.join(root, ".orchestrator");
-  const historyDir = path.join(orchestratorDir, "history");
+  const root = existsSync(path.resolve(workspaceRoot))
+    ? realpathSync(path.resolve(workspaceRoot))
+    : path.resolve(workspaceRoot);
+  const orchestratorDir = resolveSafeOrchestratorPath(root, ".orchestrator");
+  const historyDir = resolveSafeOrchestratorPath(root, ".orchestrator/history");
   await mkdir(historyDir, { recursive: true });
 
   const projectName = path.basename(root) || "Project";
@@ -143,7 +310,7 @@ export async function ensureOrchestratorWorkspace(workspaceRoot = process.cwd())
 
   const bootstrappedFiles: string[] = [];
   for (const file of starterFiles) {
-    const target = path.join(orchestratorDir, file.name);
+    const target = resolveSafeOrchestratorPath(root, `.orchestrator/${file.name}`);
     if (!existsSync(target)) {
       await writeFile(target, file.content, "utf8");
       bootstrappedFiles.push(file.name);
@@ -153,14 +320,17 @@ export async function ensureOrchestratorWorkspace(workspaceRoot = process.cwd())
   return { workspaceRoot: root, orchestratorDir, bootstrappedFiles };
 }
 
-async function readHandoutFile(
+export async function readHandoutFile(
   requestedPath: string | undefined,
   workspaceRoot: string,
-  orchestratorDir: string
+  _orchestratorDir: string
 ): Promise<{ path: string; content: string }> {
   const candidates = requestedPath
-    ? [path.resolve(workspaceRoot, requestedPath)]
-    : [path.join(workspaceRoot, "handout.md"), path.join(orchestratorDir, "HANDOUT.md")];
+    ? [resolveSafeWorkspaceReadPath(workspaceRoot, requestedPath)]
+    : [
+        resolveSafeOrchestratorPath(workspaceRoot, "handout.md"),
+        resolveSafeOrchestratorPath(workspaceRoot, ".orchestrator/HANDOUT.md"),
+      ];
 
   for (const candidate of candidates) {
     try {
@@ -350,6 +520,19 @@ export function parsePatchBlocks(rawText: string): {
   return { patches };
 }
 
+function countOccurrences(haystack: string, needle: string): number {
+  if (!needle) return 0;
+  let count = 0;
+  let pos = 0;
+  while (true) {
+    const idx = haystack.indexOf(needle, pos);
+    if (idx === -1) break;
+    count += 1;
+    pos = idx + needle.length;
+  }
+  return count;
+}
+
 export function applyPatchBlocks(
   workspaceRoot: string,
   patches: ParsedPatchBlock[],
@@ -358,73 +541,19 @@ export function applyPatchBlocks(
   applied: AppliedFileManifest[];
   rejectedPaths: Array<{ path: string; reason: string }>;
 } {
-  const absRoot = path.resolve(workspaceRoot);
-  const dryRun = Boolean(options.dryRun);
-  const stamp = options.timestamp || new Date().toISOString().replace(/[:.]/g, "-");
-  const applied: AppliedFileManifest[] = [];
-  const rejectedPaths: Array<{ path: string; reason: string }> = [];
-
-  for (const patch of patches) {
-    let absTarget: string;
-    try {
-      absTarget = resolveSafeTargetPath(absRoot, patch.relPath, options.allowlist);
-    } catch (err) {
-      rejectedPaths.push({
-        path: patch.relPath,
-        reason: err instanceof Error ? err.message : String(err),
-      });
-      continue;
-    }
-
-    const relNorm = normalizeRelPosix(path.relative(absRoot, absTarget));
-    if (!existsSync(absTarget)) {
-      rejectedPaths.push({ path: relNorm, reason: "Target file does not exist for ===PATCH:===" });
-      continue;
-    }
-    if (patch.hunks.length === 0) {
-      rejectedPaths.push({ path: relNorm, reason: "No <<<SEARCH / ===REPLACE hunks found." });
-      continue;
-    }
-
-    let content = readFileSync(absTarget, "utf8");
-    const useCrlf = content.includes("\r\n");
-    let normContent = content.replace(/\r\n/g, "\n");
-
-    let failedHunk = false;
-    for (let i = 0; i < patch.hunks.length; i++) {
-      const hunk = patch.hunks[i];
-      if (!normContent.includes(hunk.search)) {
-        rejectedPaths.push({ path: relNorm, reason: `Hunk #${i + 1} search text not found.` });
-        failedHunk = true;
-        break;
-      }
-      normContent = normContent.replace(hunk.search, hunk.replace);
-    }
-    if (failedHunk) continue;
-
-    const finalContent = useCrlf ? normContent.replace(/\n/g, "\r\n") : normContent;
-    const lines = finalContent.split(/\r?\n/).length;
-    const bytes = Buffer.byteLength(finalContent, "utf8");
-
-    if (dryRun) {
-      applied.push({ path: relNorm, action: "would_update", lines, bytes });
-      continue;
-    }
-
-    const backupAbs = path.join(absRoot, ".orchestrator", "history", "backups", stamp, relNorm);
-    mkdirSync(path.dirname(backupAbs), { recursive: true });
-    copyFileSync(absTarget, backupAbs);
-    const backupRelPath = normalizeRelPosix(path.relative(absRoot, backupAbs));
-
-    writeFileSync(absTarget, finalContent, "utf8");
-    applied.push({ path: relNorm, action: "updated", lines, bytes, backupPath: backupRelPath });
-  }
-
-  return { applied, rejectedPaths };
+  return stageAndCommitChanges(workspaceRoot, [], patches, options);
 }
+
+const READ_BLOCKED_PREFIXES = [
+  ".git",
+  ".omniroute-data",
+  ".aistudio2api-data",
+  ".gemini-web2api-data",
+];
 
 const PROTECTED_PREFIXES = [
   ".git",
+  ".orchestrator",
   ".omniroute-data",
   ".aistudio2api-data",
   ".gemini-web2api-data",
@@ -550,13 +679,42 @@ export function applyFileBlocks(
   applied: AppliedFileManifest[];
   rejectedPaths: Array<{ path: string; reason: string }>;
 } {
-  const absRoot = path.resolve(workspaceRoot);
+  return stageAndCommitChanges(workspaceRoot, blocks, [], options);
+}
+
+let backupNonceCounter = 0;
+
+export function stageAndCommitChanges(
+  workspaceRoot: string,
+  fileBlocks: ParsedFileBlock[],
+  patchBlocks: ParsedPatchBlock[],
+  options: {
+    dryRun?: boolean;
+    allowlist?: string[];
+    timestamp?: string;
+    turn?: number | null;
+    simulateWriteErrorOnIndex?: number;
+  } = {}
+): {
+  applied: AppliedFileManifest[];
+  rejectedPaths: Array<{ path: string; reason: string }>;
+} {
+  const rawRoot = path.resolve(workspaceRoot);
+  const absRoot = existsSync(rawRoot) ? realpathSync(rawRoot) : rawRoot;
   const dryRun = Boolean(options.dryRun);
   const stamp = options.timestamp || new Date().toISOString().replace(/[:.]/g, "-");
-  const applied: AppliedFileManifest[] = [];
   const rejectedPaths: Array<{ path: string; reason: string }> = [];
 
-  for (const block of blocks) {
+  type StagedEntry = {
+    absTarget: string;
+    relNorm: string;
+    existed: boolean;
+    content: string;
+  };
+
+  const stagedMap = new Map<string, StagedEntry>();
+
+  for (const block of fileBlocks) {
     let absTarget: string;
     try {
       absTarget = resolveSafeTargetPath(absRoot, block.relPath, options.allowlist);
@@ -569,42 +727,155 @@ export function applyFileBlocks(
     }
 
     const relNorm = normalizeRelPosix(path.relative(absRoot, absTarget));
-    const existed = existsSync(absTarget);
-    const lines = block.content.endsWith("\n")
-      ? block.content.slice(0, -1).split("\n").length
-      : block.content.split("\n").length;
-    const bytes = Buffer.byteLength(block.content, "utf8");
+    const prev = stagedMap.get(absTarget);
+    const existed = prev ? prev.existed : existsSync(absTarget);
+    stagedMap.set(absTarget, {
+      absTarget,
+      relNorm,
+      existed,
+      content: block.content,
+    });
+  }
 
-    if (dryRun) {
-      applied.push({
-        path: relNorm,
-        action: existed ? "would_update" : "would_create",
-        lines,
-        bytes,
+  for (const patch of patchBlocks) {
+    let absTarget: string;
+    try {
+      absTarget = resolveSafeTargetPath(absRoot, patch.relPath, options.allowlist);
+    } catch (err) {
+      rejectedPaths.push({
+        path: patch.relPath,
+        reason: err instanceof Error ? err.message : String(err),
       });
       continue;
     }
 
-    let backupRelPath: string | undefined;
-    if (existed) {
-      const backupAbs = path.join(absRoot, ".orchestrator", "history", "backups", stamp, relNorm);
-      mkdirSync(path.dirname(backupAbs), { recursive: true });
-      copyFileSync(absTarget, backupAbs);
-      backupRelPath = normalizeRelPosix(path.relative(absRoot, backupAbs));
+    const relNorm = normalizeRelPosix(path.relative(absRoot, absTarget));
+    const prev = stagedMap.get(absTarget);
+    const existed = prev ? prev.existed : existsSync(absTarget);
+    if (!existed && !prev) {
+      rejectedPaths.push({ path: relNorm, reason: "Target file does not exist for ===PATCH:===" });
+      continue;
+    }
+    if (patch.hunks.length === 0) {
+      rejectedPaths.push({ path: relNorm, reason: "No <<<SEARCH / ===REPLACE hunks found." });
+      continue;
     }
 
-    mkdirSync(path.dirname(absTarget), { recursive: true });
-    writeFileSync(absTarget, block.content, "utf8");
-    applied.push({
-      path: relNorm,
-      action: existed ? "updated" : "created",
-      lines,
-      bytes,
-      ...(backupRelPath ? { backupPath: backupRelPath } : {}),
+    const rawContent = prev ? prev.content : readFileSync(absTarget, "utf8");
+    const useCrlf = rawContent.includes("\r\n");
+    let normContent = rawContent.replace(/\r\n/g, "\n");
+
+    let failedHunk = false;
+    for (let i = 0; i < patch.hunks.length; i++) {
+      const hunk = patch.hunks[i];
+      const matches = countOccurrences(normContent, hunk.search);
+      if (matches === 0) {
+        rejectedPaths.push({ path: relNorm, reason: `Hunk #${i + 1} search text not found.` });
+        failedHunk = true;
+        break;
+      }
+      if (matches > 1) {
+        rejectedPaths.push({
+          path: relNorm,
+          reason: `Hunk #${i + 1} ambiguous search block: matched ${matches} locations.`,
+        });
+        failedHunk = true;
+        break;
+      }
+      const idx = normContent.indexOf(hunk.search);
+      normContent =
+        normContent.slice(0, idx) +
+        hunk.replace +
+        normContent.slice(idx + hunk.search.length);
+    }
+    if (failedHunk) continue;
+
+    const finalContent = useCrlf ? normContent.replace(/\n/g, "\r\n") : normContent;
+    stagedMap.set(absTarget, {
+      absTarget,
+      relNorm,
+      existed,
+      content: finalContent,
     });
   }
 
-  return { applied, rejectedPaths };
+  // Transactional gate: abort all writes if any block/patch was rejected
+  if (rejectedPaths.length > 0) {
+    return { applied: [], rejectedPaths };
+  }
+
+  const stagedEntries = Array.from(stagedMap.values());
+  if (dryRun) {
+    return {
+      applied: stagedEntries.map((entry) => ({
+        path: entry.relNorm,
+        action: entry.existed ? "would_update" : "would_create",
+        lines: entry.content.endsWith("\n")
+          ? entry.content.slice(0, -1).split("\n").length
+          : entry.content.split("\n").length,
+        bytes: Buffer.byteLength(entry.content, "utf8"),
+      })),
+      rejectedPaths: [],
+    };
+  }
+
+  backupNonceCounter += 1;
+  const nonce = `${process.pid}-${Date.now()}-${backupNonceCounter}`;
+  const backupBatchDirRel = `.orchestrator/history/backups/${stamp}-t${options.turn ?? 0}-${nonce}`;
+  const backupBatchDirAbs = resolveSafeOrchestratorPath(absRoot, backupBatchDirRel);
+
+  const committed: Array<{
+    entry: StagedEntry;
+    backupAbs?: string;
+    backupRel?: string;
+  }> = [];
+
+  try {
+    for (let idx = 0; idx < stagedEntries.length; idx++) {
+      const entry = stagedEntries[idx];
+      let backupAbs: string | undefined;
+      let backupRel: string | undefined;
+      if (entry.existed) {
+        backupAbs = resolveSafeOrchestratorPath(absRoot, `${backupBatchDirRel}/${entry.relNorm}`);
+        mkdirSync(path.dirname(backupAbs), { recursive: true });
+        copyFileSync(entry.absTarget, backupAbs);
+        backupRel = normalizeRelPosix(path.relative(absRoot, backupAbs));
+      }
+      if (options.simulateWriteErrorOnIndex === idx) {
+        throw new Error(`Simulated write failure on ${entry.relNorm}`);
+      }
+      mkdirSync(path.dirname(entry.absTarget), { recursive: true });
+      writeFileSync(entry.absTarget, entry.content, "utf8");
+      committed.push({ entry, backupAbs, backupRel });
+    }
+  } catch (err) {
+    for (let i = committed.length - 1; i >= 0; i--) {
+      const item = committed[i];
+      try {
+        if (item.backupAbs && existsSync(item.backupAbs)) {
+          copyFileSync(item.backupAbs, item.entry.absTarget);
+        } else if (!item.entry.existed && existsSync(item.entry.absTarget)) {
+          unlinkSync(item.entry.absTarget);
+        }
+      } catch {
+        // Best-effort rollback
+      }
+    }
+    throw err;
+  }
+
+  return {
+    applied: committed.map(({ entry, backupRel }) => ({
+      path: entry.relNorm,
+      action: entry.existed ? "updated" : "created",
+      lines: entry.content.endsWith("\n")
+        ? entry.content.slice(0, -1).split("\n").length
+        : entry.content.split("\n").length,
+      bytes: Buffer.byteLength(entry.content, "utf8"),
+      ...(backupRel ? { backupPath: backupRel } : {}),
+    })),
+    rejectedPaths: [],
+  };
 }
 
 interface McpExtraContext {
@@ -862,11 +1133,16 @@ server.registerTool(
       );
     }
 
-    const targetRoot = workspaceRoot?.trim() ? path.resolve(workspaceRoot.trim()) : WORKSPACE_ROOT;
+    let targetRoot: string;
+    try {
+      targetRoot = resolveApprovedWorkspaceRoot(workspaceRoot);
+    } catch (err) {
+      return errorResult(err instanceof Error ? err.message : String(err));
+    }
     const { orchestratorDir, bootstrappedFiles } = await ensureOrchestratorWorkspace(targetRoot);
-    const memoryPath = path.join(orchestratorDir, "MEMORY.md");
-    const nextTaskPath = path.join(orchestratorDir, "NEXT_TASK.md");
-    const historyDir = path.join(orchestratorDir, "history");
+    const memoryPath = resolveSafeOrchestratorPath(targetRoot, ".orchestrator/MEMORY.md");
+    const nextTaskPath = resolveSafeOrchestratorPath(targetRoot, ".orchestrator/NEXT_TASK.md");
+    const historyDir = resolveSafeOrchestratorPath(targetRoot, ".orchestrator/history");
 
     let memoryContent: string;
     try {
@@ -1013,14 +1289,19 @@ server.registerTool(
       );
     }
 
-    const targetRoot = workspaceRoot?.trim() ? path.resolve(workspaceRoot.trim()) : WORKSPACE_ROOT;
-    const { orchestratorDir } = await ensureOrchestratorWorkspace(targetRoot);
-    const historyDir = path.join(orchestratorDir, "history");
+    let targetRoot: string;
+    try {
+      targetRoot = resolveApprovedWorkspaceRoot(workspaceRoot);
+    } catch (err) {
+      return errorResult(err instanceof Error ? err.message : String(err));
+    }
+    await ensureOrchestratorWorkspace(targetRoot);
+    const historyDir = resolveSafeOrchestratorPath(targetRoot, ".orchestrator/history");
     await mkdir(historyDir, { recursive: true });
 
     let memorySnippet = "";
     try {
-      memorySnippet = (await readFile(path.join(orchestratorDir, "MEMORY.md"), "utf8")).trim();
+      memorySnippet = (await readFile(resolveSafeOrchestratorPath(targetRoot, ".orchestrator/MEMORY.md"), "utf8")).trim();
     } catch {}
 
     const contextSections: string[] = [];
@@ -1031,7 +1312,7 @@ server.registerTool(
     if (contextFiles && contextFiles.length > 0) {
       for (const rel of contextFiles) {
         try {
-          const safePath = resolveSafeTargetPath(targetRoot, rel);
+          const safePath = resolveSafeWorkspaceReadPath(targetRoot, rel);
           const content = await readFile(safePath, "utf8");
           contextSections.push(`## CONTEXT FILE: ${rel}\n${content}`);
         } catch (err) {
@@ -1107,89 +1388,142 @@ server.registerTool(
       };
     }
 
-    const fileRes = applyFileBlocks(targetRoot, parsed.blocks, {
+    if (parsedStatus === "INVALID_OR_MISSING") {
+      return {
+        isError: true as const,
+        content: [
+          {
+            type: "text" as const,
+            text: [
+              `Status: INVALID_OR_MISSING`,
+              `Model: ${routedModel}`,
+              `ElapsedMs: ${elapsedMs}`,
+              `DryRun: ${Boolean(dryRun)}`,
+              `ArchivePath: ${archiveRel}`,
+              `AppliedCount: 0`,
+              `RejectedCount: 0`,
+              `VerifyStatus: SKIPPED`,
+              `ShouldStop: true`,
+              `StopReason: invalid_or_missing_status`,
+              `Warnings: Skipped all disk writes because worker response omitted or returned an invalid trailing ORCHESTRATOR_STATUS line.`,
+            ].join("\n"),
+          },
+        ],
+        structuredContent: {
+          parsedStatus: "INVALID_OR_MISSING",
+          shouldStop: true,
+          stopReason: "invalid_or_missing_status",
+          appliedCount: 0,
+          appliedFiles: [],
+          rejectedCount: 0,
+          rejectedPaths: [],
+          verifyStatus: "SKIPPED",
+          verifyPassed: false,
+          repairAttempts: 0,
+        },
+      };
+    }
+
+    const batchRes = stageAndCommitChanges(targetRoot, parsed.blocks, parsedPatches.patches, {
       dryRun: Boolean(dryRun),
       allowlist: targetFiles,
       timestamp: stamp,
+      turn,
     });
-    const patchRes = applyPatchBlocks(targetRoot, parsedPatches.patches, {
-      dryRun: Boolean(dryRun),
-      allowlist: targetFiles,
-      timestamp: stamp,
-    });
-    const applied = [...fileRes.applied, ...patchRes.applied];
-    const rejectedPaths = [...fileRes.rejectedPaths, ...patchRes.rejectedPaths];
+    const applied = batchRes.applied;
+    const rejectedPaths = batchRes.rejectedPaths;
 
     let verifyStatus = "SKIPPED";
     let repairAttempts = 0;
     let verifyOutput = "";
     if (verifyCmd && verifyCmd.trim().length > 0 && !dryRun && applied.length > 0) {
-      const configuredMaxRepairs = maxRepairAttempts ?? brainSettings.execution.maxRepairAttempts;
-      const maxRepairs = configuredMaxRepairs === "unlimited" ? Number.POSITIVE_INFINITY : configuredMaxRepairs;
-      for (let attempt = 0; attempt <= maxRepairs; attempt++) {
-        const res = spawnSync(verifyCmd, { cwd: targetRoot, shell: true, encoding: "utf8", timeout: 60_000 });
-        if (res.status === 0) {
-          verifyStatus = "PASS";
-          break;
-        }
+      let verifyArgv: string[];
+      try {
+        verifyArgv = parseVerifyCommandArgv(verifyCmd);
+      } catch (err) {
         verifyStatus = "FAIL";
-        verifyOutput = ((res.stderr || "") + "\n" + (res.stdout || "")).trim().slice(-1200);
-        if (attempt < maxRepairs) {
-          repairAttempts += 1;
-          try {
-            const repairFiles = Array.from(new Set([...applied.map((f) => f.path), ...(targetFiles || [])]));
-            const fileSnapshots: string[] = [];
-            for (const rel of repairFiles) {
-              try {
-                const safe = resolveSafeTargetPath(targetRoot, rel);
-                if (existsSync(safe)) {
-                  const text = readFileSync(safe, "utf8").slice(0, 40_000);
-                  fileSnapshots.push(`## CURRENT FILE: ${rel}\n${text}`);
-                }
-              } catch { /* ignore */ }
-            }
-            const repairPrompt = [
-              `The previous edit failed verification (${verifyCmd}):`,
-              verifyOutput,
-              ...fileSnapshots,
-              "Fix the issue using ===PATCH:=== or ===FILE:=== blocks.",
-            ].join("\n\n");
+        verifyOutput = err instanceof Error ? err.message : String(err);
+        verifyArgv = [];
+      }
 
-            const repairStream = await streamOmniRouteCompletion({
-              baseUrl,
-              apiKey: rawKey,
-              model: targetModel,
-              messages: [
-                { role: "system", content: APPLY_SYSTEM_PROMPT },
-                { role: "user", content: repairPrompt },
-              ],
-              timeoutMs,
-              heartbeatMs: brainSettings.execution.mcpProgressHeartbeatMs,
-              extra: extra as McpExtraContext,
-            });
-            parsedStatus = parseOrchestratorStatus(repairStream.text);
-            guardrail = evaluateStopGuardrail(parsedStatus, turn, maxTurns);
-            const rf = parseFileBlocks(repairStream.text);
-            const rp = parsePatchBlocks(repairStream.text);
-            let repairChanges = 0;
-            if (!rf.unclosedPath && !rp.unclosedPath) {
-              const rfRes = applyFileBlocks(targetRoot, rf.blocks, {
-                allowlist: targetFiles,
-                timestamp: `${stamp}-r${repairAttempts}`,
+      if (verifyArgv.length > 0) {
+        const verifyExe = Bun.which(verifyArgv[0]) ?? verifyArgv[0];
+        const configuredMaxRepairs = maxRepairAttempts ?? brainSettings.execution.maxRepairAttempts;
+        const maxRepairs = configuredMaxRepairs === "unlimited" ? Number.POSITIVE_INFINITY : configuredMaxRepairs;
+        for (let attempt = 0; attempt <= maxRepairs; attempt++) {
+          const res = spawnSync(verifyExe, verifyArgv.slice(1), {
+            cwd: targetRoot,
+            shell: false,
+            encoding: "utf8",
+            timeout: 60_000,
+          });
+          if (res.status === 0) {
+            verifyStatus = "PASS";
+            break;
+          }
+          verifyStatus = "FAIL";
+          verifyOutput = ((res.stderr || "") + "\n" + (res.stdout || "")).trim().slice(-1200);
+          if (attempt < maxRepairs) {
+            repairAttempts += 1;
+            try {
+              const repairFiles = Array.from(new Set([...applied.map((f) => f.path), ...(targetFiles || [])]));
+              const fileSnapshots: string[] = [];
+              for (const rel of repairFiles) {
+                try {
+                  const safe = resolveSafeTargetPath(targetRoot, rel);
+                  if (existsSync(safe)) {
+                    const text = readFileSync(safe, "utf8").slice(0, 40_000);
+                    fileSnapshots.push(`## CURRENT FILE: ${rel}\n${text}`);
+                  }
+                } catch { /* ignore */ }
+              }
+              const repairPrompt = [
+                `The previous edit failed verification (${verifyCmd}):`,
+                verifyOutput,
+                ...fileSnapshots,
+                "Fix the issue using ===PATCH:=== or ===FILE:=== blocks.",
+              ].join("\n\n");
+
+              const repairStream = await streamOmniRouteCompletion({
+                baseUrl,
+                apiKey: rawKey,
+                model: targetModel,
+                messages: [
+                  { role: "system", content: APPLY_SYSTEM_PROMPT },
+                  { role: "user", content: repairPrompt },
+                ],
+                timeoutMs,
+                heartbeatMs: brainSettings.execution.mcpProgressHeartbeatMs,
+                extra: extra as McpExtraContext,
               });
-              const rpRes = applyPatchBlocks(targetRoot, rp.patches, {
-                allowlist: targetFiles,
-                timestamp: `${stamp}-r${repairAttempts}`,
-              });
-              repairChanges = rfRes.applied.length + rpRes.applied.length;
-            }
-            if (parsedStatus === "NEED_HUMAN") break;
-            if (shouldTripRepairCircuitBreaker(repairChanges)) {
-              verifyOutput = `${verifyOutput}\n[circuit-breaker] Repair attempt ${repairAttempts} applied 0 changes; stopping repair loop.`.trim();
+              parsedStatus = parseOrchestratorStatus(repairStream.text);
+              guardrail = evaluateStopGuardrail(parsedStatus, turn, maxTurns);
+              if (parsedStatus === "INVALID_OR_MISSING") {
+                verifyOutput = `${verifyOutput}\n[status-gate] Repair attempt ${repairAttempts} returned INVALID_OR_MISSING; skipping disk writes.`.trim();
+                break;
+              }
+              const rf = parseFileBlocks(repairStream.text);
+              const rp = parsePatchBlocks(repairStream.text);
+              let repairChanges = 0;
+              if (!rf.unclosedPath && !rp.unclosedPath) {
+                const repairBatch = stageAndCommitChanges(targetRoot, rf.blocks, rp.patches, {
+                  allowlist: targetFiles,
+                  timestamp: `${stamp}-r${repairAttempts}`,
+                  turn,
+                });
+                repairChanges = repairBatch.applied.length;
+                if (repairBatch.rejectedPaths.length > 0) {
+                  rejectedPaths.push(...repairBatch.rejectedPaths);
+                }
+              }
+              if (parsedStatus === "NEED_HUMAN") break;
+              if (shouldTripRepairCircuitBreaker(repairChanges)) {
+                verifyOutput = `${verifyOutput}\n[circuit-breaker] Repair attempt ${repairAttempts} applied 0 changes; stopping repair loop.`.trim();
+                break;
+              }
+            } catch {
               break;
             }
-          } catch {
-            break;
           }
         }
       }
@@ -1243,6 +1577,8 @@ server.registerTool(
         stopReason: guardrail.stopReason,
         appliedCount: applied.length,
         appliedFiles: applied.map((f) => f.path),
+        rejectedCount: rejectedPaths.length,
+        rejectedPaths: rejectedPaths.map((r) => `${r.path}: ${r.reason}`),
         verifyStatus,
         verifyPassed: verifyStatus === "PASS",
         repairAttempts,
