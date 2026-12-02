@@ -209,6 +209,16 @@ describe("Phase 44: async verifyCmd & cumulative repair time budget", () => {
     expect(timeoutRes.ok).toBe(false);
     expect(timeoutRes.timedOut).toBe(true);
     expect(timeoutRes.output).toContain("timed out");
+
+    // Phase 53 P2: secret straddling maxOutputChars boundary is redacted before slicing
+    const secretTailRes = await runVerifyCommandAsync(
+      "bun -e \"console.log('A'.repeat(210) + ' sk-boundary1234567890abcdef')\"",
+      ws,
+      { maxOutputChars: 200 }
+    );
+    expect(secretTailRes.ok).toBe(true);
+    expect(secretTailRes.output).not.toContain("sk-boundary1234567890abcdef");
+    expect(secretTailRes.output).toContain("[REDACTED]");
   });
 
   test("isRepairTimeBudgetExceeded checks boundaries and buildApplyStructuredContent preserves repair_time_budget_exhausted", () => {

@@ -24,13 +24,18 @@ export const DEFAULT_REDACTION_PATTERNS: readonly RedactionRule[] = [
     replacement: "$1[REDACTED]",
   },
   {
+    name: "bearer-token-standalone",
+    pattern: /(\bBearer\s+)[A-Za-z0-9._\-]+/gi,
+    replacement: "$1[REDACTED]",
+  },
+  {
     name: "cookie-header",
     pattern: /(\b(?:Set-Cookie|Cookie)\s*:\s*)[^\r\n]+/gi,
     replacement: "$1[REDACTED]",
   },
   {
     name: "provider-token-sk",
-    pattern: /\bsk-[A-Za-z0-9_-]{16,}/g,
+    pattern: /\b(?:sk|omni)-?[A-Za-z0-9_-]{12,}/g,
     replacement: "[REDACTED]",
   },
   {
@@ -56,16 +61,21 @@ export const DEFAULT_REDACTION_PATTERNS: readonly RedactionRule[] = [
   {
     name: "secret-assignment-quoted",
     pattern:
-      /((?:["'])?[A-Za-z0-9_.-]*(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret|password|cookie|private[_-]?key)[A-Za-z0-9_.-]*(?:["'])?\s*[:=]\s*)(["'])(?:\\.|(?!\2)[^\\\r\n])+\2/gi,
+      /((?:["'])?[A-Za-z0-9_.-]*(?:api[_-]?key|access[_-]?token|auth[_-]?token|token|secret|password|cookie|private[_-]?key)[A-Za-z0-9_.-]*(?:["'])?\s*[:=]\s*)(["'])(?:\\.|(?!\2)[^\\\r\n])+\2/gi,
     replacement: "$1$2[REDACTED]$2",
   },
   {
     name: "secret-assignment-unquoted",
     pattern:
-      /(\b[A-Za-z0-9_.-]*(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret|password|cookie|private[_-]?key)[A-Za-z0-9_.-]*\s*[:=]\s*)(?!["'])(?!\[REDACTED\])[^\s,;'"`{}\[\]]+/gi,
+      /(\b[A-Za-z0-9_.-]*(?:api[_-]?key|access[_-]?token|auth[_-]?token|token|secret|password|cookie|private[_-]?key)[A-Za-z0-9_.-]*\s*[:=]\s*)(?!["'])(?!\[REDACTED\])[^\s,;'"`{}\[\]]+/gi,
     replacement: "$1[REDACTED]",
   },
 ];
+
+function isSafeRedactionRegex(pattern: string): boolean {
+  // Reject nested quantifiers such as (a+)+, (\w*)*, (?:a+){2,} that can cause catastrophic backtracking
+  return !/\([^)]*(?:\+|\*|\{\d+,\d*\})[^)]*\)\s*(?:\+|\*|\?|\{\d+)/.test(pattern);
+}
 
 export function compileRedactionPatterns(customPatterns?: readonly string[]): RegExp[] {
   if (!Array.isArray(customPatterns) || customPatterns.length === 0) {
@@ -86,7 +96,8 @@ export function compileRedactionPatterns(customPatterns?: readonly string[]): Re
     if (
       trimmed.length === 0 ||
       trimmed.length > MAX_REDACTION_PATTERN_LENGTH ||
-      seen.has(trimmed)
+      seen.has(trimmed) ||
+      !isSafeRedactionRegex(trimmed)
     ) {
       continue;
     }

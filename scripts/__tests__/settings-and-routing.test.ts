@@ -144,5 +144,23 @@ describe("web-only routing, restart detection, and circuit breaker", () => {
       },
     });
     expect(normalized.security.redactionPatterns).toEqual(["valid_[0-9]+"]);
+
+    // Phase 53 P1 & P2: standalone Bearer, bare token=, omni..., unhyphenated sk..., and ReDoS guard
+    const legacySample = [
+      "Bearer standalone-bearer-xyz",
+      "token=bare_token_98765",
+      "OMNI=omni1234567890abcdef",
+      "SK_RAW=sk1234567890abcdef",
+    ].join("\n");
+    const legacyRedacted = redactSensitiveOutput(legacySample, ["(a+)+$"]);
+    expect(legacyRedacted).not.toContain("standalone-bearer-xyz");
+    expect(legacyRedacted).not.toContain("bare_token_98765");
+    expect(legacyRedacted).not.toContain("omni1234567890abcdef");
+    expect(legacyRedacted).not.toContain("sk1234567890abcdef");
+
+    const t0 = Date.now();
+    const longInput = "a".repeat(5000) + "!";
+    expect(redactSensitiveOutput(longInput, ["(a+)+$"])).toBe(longInput);
+    expect(Date.now() - t0).toBeLessThan(200);
   });
 });

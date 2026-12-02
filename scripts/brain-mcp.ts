@@ -966,7 +966,7 @@ export async function runVerifyCommandAsync(
         : base;
       const safeOut = redactSensitiveOutput(stdout, opts?.redactionPatterns);
       const safeErr = redactSensitiveOutput(stderr, opts?.redactionPatterns);
-      const safeCombined = redactSensitiveOutput(output.slice(-maxChars), opts?.redactionPatterns);
+      const safeCombined = redactSensitiveOutput(output, opts?.redactionPatterns).slice(-maxChars);
       resolve({
         ok: !timedOut && code === 0,
         exitCode: code,
