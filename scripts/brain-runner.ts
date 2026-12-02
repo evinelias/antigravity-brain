@@ -114,14 +114,20 @@ export interface ParsedApplyResult {
   isError: boolean;
   parsedStatus: "CONTINUE" | "DONE" | "NEED_HUMAN" | "INVALID_OR_MISSING";
   verifyStatus: "PASS" | "FAIL" | "SKIPPED" | "UNKNOWN";
+  verifyPassed: boolean;
   appliedCount: number | null;
   appliedFiles: string[];
   needHuman: boolean;
+  shouldStop: boolean;
+  stopReason?: string;
   shouldHalt: boolean;
   haltReason?: string;
 }
 
-export function parseApplyResult(result: unknown): ParsedApplyResult {
+export function parseApplyResult(
+  result: unknown,
+  opts?: { verifyRequested?: boolean }
+): ParsedApplyResult {
   const res = result as { isError?: boolean; structuredContent?: Record<string, unknown> } | null | undefined;
   const rawText = extractTextContent(result);
   const structured = res?.structuredContent;
@@ -134,7 +140,7 @@ export function parseApplyResult(result: unknown): ParsedApplyResult {
       ? rawStatus
       : "INVALID_OR_MISSING";
 
-  const verifyMatch = rawText.match(/VerifyStatus\s*:\s*(PASS|FAIL|SKIPPED)/i);
+  const verifyMatch = rawText.match(/VerifyStatus\s*:\s*(PASS|FAIL|SKIPPED|UNKNOWN)/i);
   const verifyRaw = String(structured?.verifyStatus ?? verifyMatch?.[1] ?? "UNKNOWN").toUpperCase();
   const verifyStatus: ParsedApplyResult["verifyStatus"] =
     verifyRaw === "PASS" || verifyRaw === "FAIL" || verifyRaw === "SKIPPED" ? verifyRaw : "UNKNOWN";
@@ -151,22 +157,44 @@ export function parseApplyResult(result: unknown): ParsedApplyResult {
       ? Number(appliedMatch[1])
       : null;
 
+  const effectiveApplied = appliedCount ?? appliedFiles.length;
+  const verifyRequested = Boolean(opts?.verifyRequested);
+  const unverifiedWithVerifyCmd = verifyRequested && effectiveApplied > 0 && verifyStatus !== "PASS";
+  const verifyPassed =
+    typeof structured?.verifyPassed === "boolean" && !unverifiedWithVerifyCmd
+      ? structured.verifyPassed
+      : verifyStatus === "PASS";
+
   const needHuman = parsedStatus === "NEED_HUMAN";
+  const structuredShouldStop = typeof structured?.shouldStop === "boolean" ? structured.shouldStop : false;
+  const structuredStopReason =
+    typeof structured?.stopReason === "string" && structured.stopReason.trim().length > 0
+      ? structured.stopReason.trim()
+      : undefined;
 
   let haltReason: string | undefined;
   if (isError) haltReason = "APPLY_TOOL_ERROR";
   else if (verifyStatus === "FAIL") haltReason = "VERIFY_FAILED";
+  else if (unverifiedWithVerifyCmd) haltReason = `VERIFY_${verifyStatus}_WITH_VERIFY_CMD`;
   else if (needHuman) haltReason = "NEED_HUMAN";
+  else if (parsedStatus === "INVALID_OR_MISSING") haltReason = structuredStopReason ?? "INVALID_OR_MISSING_STATUS";
+  else if (structuredShouldStop) haltReason = structuredStopReason ?? (parsedStatus === "DONE" ? "status_done" : "STRUCTURED_SHOULD_STOP");
+
+  const shouldHalt = Boolean(haltReason);
+  const shouldStop = shouldHalt || structuredShouldStop;
 
   return {
     rawText,
     isError,
     parsedStatus,
     verifyStatus,
+    verifyPassed,
     appliedCount,
     appliedFiles,
     needHuman,
-    shouldHalt: Boolean(haltReason),
+    shouldStop,
+    stopReason: haltReason ?? structuredStopReason,
+    shouldHalt,
     haltReason,
   };
 }
@@ -418,26 +446,31 @@ export async function runHeadlessLoop(
       }
     );
 
-    const applyParsed = parseApplyResult(applyRes);
+    const applyParsed = parseApplyResult(applyRes, { verifyRequested: Boolean(cfg.verifyCmd) });
     writeRunnerHandout(cfg.workspace, {
       turn,
       applyResult: applyParsed,
       verifyCmd: cfg.verifyCmd,
     });
     logFn(
-      `Turn ${turn} [apply] summary: status=${applyParsed.parsedStatus} applied=${applyParsed.appliedCount ?? "unknown"} verify=${applyParsed.verifyStatus} isError=${applyParsed.isError} needHuman=${applyParsed.needHuman}`
+      `Turn ${turn} [apply] summary: status=${applyParsed.parsedStatus} applied=${applyParsed.appliedCount ?? "unknown"} verify=${applyParsed.verifyStatus} isError=${applyParsed.isError} needHuman=${applyParsed.needHuman} shouldStop=${applyParsed.shouldStop}`
     );
     if (applyParsed.shouldHalt) {
       const firstLine = applyParsed.rawText.split(/\r?\n/)[0] ?? applyParsed.haltReason ?? "apply failed";
+      const isCleanDone =
+        applyParsed.parsedStatus === "DONE" &&
+        !applyParsed.isError &&
+        applyParsed.verifyStatus !== "FAIL" &&
+        !(Boolean(cfg.verifyCmd) && (applyParsed.appliedCount ?? applyParsed.appliedFiles.length) > 0 && applyParsed.verifyStatus !== "PASS");
       logFn(`Halting loop after Turn ${turn} [apply] (${applyParsed.haltReason}): ${firstLine}`);
       persistFn({
-        status: applyParsed.needHuman ? "need_human" : "error",
+        status: isCleanDone ? "done" : applyParsed.needHuman ? "need_human" : "error",
         phase: "apply-halted",
-        lastOrchestratorStatus: applyParsed.needHuman ? "NEED_HUMAN" : undefined,
+        lastOrchestratorStatus: applyParsed.parsedStatus,
         stopReason: applyParsed.haltReason,
-        lastError: applyParsed.needHuman ? undefined : redactSecrets(firstLine),
+        lastError: isCleanDone || applyParsed.needHuman ? undefined : redactSecrets(firstLine),
       });
-      return applyParsed.needHuman ? 2 : 1;
+      return isCleanDone ? 0 : applyParsed.needHuman ? 2 : 1;
     }
   }
 

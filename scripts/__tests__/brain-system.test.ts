@@ -205,7 +205,7 @@ describe("brain-runner contextFiles, result parsing, and turn limits", () => {
     expect(passRes.shouldHalt).toBe(false);
 
     const skippedRes = parseApplyResult({
-      content: [{ type: "text", text: "AppliedCount: 1\nVerifyStatus: SKIPPED" }],
+      content: [{ type: "text", text: "Status: CONTINUE\nAppliedCount: 1\nVerifyStatus: SKIPPED" }],
     });
     expect(skippedRes.verifyStatus).toBe("SKIPPED");
     expect(skippedRes.shouldHalt).toBe(false);

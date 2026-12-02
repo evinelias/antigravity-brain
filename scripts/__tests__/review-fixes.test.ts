@@ -212,3 +212,147 @@ describe("Phase 23: multi-hop circular symlink detection", () => {
     }
   });
 });
+
+describe("Phase 24: fail-safe status, shouldStop, and unverified verifyCmd handling", () => {
+  test("fails closed when appliedCount > 0 but final status is INVALID_OR_MISSING", async () => {
+    const ws = makeTempDir("runner-invalid-status");
+    fs.mkdirSync(path.join(ws, ".orchestrator"), { recursive: true });
+    fs.writeFileSync(path.join(ws, ".orchestrator", "MEMORY.md"), "# Memory\n", "utf8");
+    fs.writeFileSync(path.join(ws, ".orchestrator", "NEXT_TASK.md"), "# Task 1\n", "utf8");
+    fs.writeFileSync(path.join(ws, ".orchestrator", "HANDOUT.md"), "# Initial Handout\n", "utf8");
+
+    const parsed = parseApplyResult({
+      content: [
+        {
+          type: "text",
+          text: "Model: brain-code\nAppliedCount: 1\nVerifyStatus: PASS\nFiles:\n- src/no-status.ts (created, 5 lines, 50 bytes)",
+        },
+      ],
+    });
+    expect(parsed.parsedStatus).toBe("INVALID_OR_MISSING");
+    expect(parsed.shouldStop).toBe(true);
+    expect(parsed.shouldHalt).toBe(true);
+    expect(parsed.haltReason).toBe("INVALID_OR_MISSING_STATUS");
+
+    let thinkCalls = 0;
+    const mockClient: McpClientLike = {
+      async callTool({ name }) {
+        if (name === "consult_brain") {
+          thinkCalls += 1;
+          return { content: [{ type: "text", text: "ORCHESTRATOR_STATUS: CONTINUE\nShouldStop: false" }] };
+        }
+        if (name === "consult_brain_apply") {
+          return {
+            content: [
+              {
+                type: "text",
+                text: "Model: brain-code\nAppliedCount: 1\nVerifyStatus: PASS\nFiles:\n- src/no-status.ts (created, 5 lines, 50 bytes)",
+              },
+            ],
+          };
+        }
+        throw new Error(`Unexpected tool: ${name}`);
+      },
+    };
+
+    const cfg = parseRunnerArgs(["--workspace", ws, "--verify", "bun test", "--max-turns", "5"]);
+    const exitCode = await runHeadlessLoop(cfg, mockClient, new Map(), { log: () => {} });
+    expect(exitCode).toBe(1);
+    expect(thinkCalls).toBe(1);
+    const handout = fs.readFileSync(path.join(ws, ".orchestrator", "HANDOUT.md"), "utf8");
+    expect(handout).toContain("src/no-status.ts");
+    expect(handout).toContain("Apply Status**: INVALID_OR_MISSING");
+  });
+
+  test("honors structuredContent.shouldStop and stopReason even when parsedStatus is CONTINUE", async () => {
+    const ws = makeTempDir("runner-structured-stop");
+    fs.mkdirSync(path.join(ws, ".orchestrator"), { recursive: true });
+    fs.writeFileSync(path.join(ws, ".orchestrator", "MEMORY.md"), "# Memory\n", "utf8");
+    fs.writeFileSync(path.join(ws, ".orchestrator", "NEXT_TASK.md"), "# Task 1\n", "utf8");
+    fs.writeFileSync(path.join(ws, ".orchestrator", "HANDOUT.md"), "# Initial Handout\n", "utf8");
+
+    const parsed = parseApplyResult({
+      content: [{ type: "text", text: "Status: CONTINUE\nAppliedCount: 1\nVerifyStatus: PASS" }],
+      structuredContent: {
+        parsedStatus: "CONTINUE",
+        shouldStop: true,
+        stopReason: "max_turns_reached",
+        appliedCount: 1,
+        verifyStatus: "PASS",
+        verifyPassed: true,
+      },
+    });
+    expect(parsed.shouldStop).toBe(true);
+    expect(parsed.shouldHalt).toBe(true);
+    expect(parsed.stopReason).toBe("max_turns_reached");
+
+    let thinkCalls = 0;
+    const mockClient: McpClientLike = {
+      async callTool({ name }) {
+        if (name === "consult_brain") {
+          thinkCalls += 1;
+          return { content: [{ type: "text", text: "ORCHESTRATOR_STATUS: CONTINUE\nShouldStop: false" }] };
+        }
+        if (name === "consult_brain_apply") {
+          return {
+            content: [{ type: "text", text: "Status: CONTINUE\nAppliedCount: 1\nVerifyStatus: PASS" }],
+            structuredContent: {
+              parsedStatus: "CONTINUE",
+              shouldStop: true,
+              stopReason: "max_turns_reached",
+              appliedCount: 1,
+              verifyStatus: "PASS",
+              verifyPassed: true,
+            },
+          };
+        }
+        throw new Error(`Unexpected tool: ${name}`);
+      },
+    };
+
+    const cfg = parseRunnerArgs(["--workspace", ws, "--max-turns", "5"]);
+    const exitCode = await runHeadlessLoop(cfg, mockClient, new Map(), { log: () => {} });
+    expect(exitCode).toBe(1);
+    expect(thinkCalls).toBe(1);
+  });
+
+  test("treats VerifyStatus: UNKNOWN as failure when verifyCmd is active and files were applied", async () => {
+    const ws = makeTempDir("runner-verify-unknown");
+    fs.mkdirSync(path.join(ws, ".orchestrator"), { recursive: true });
+    fs.writeFileSync(path.join(ws, ".orchestrator", "MEMORY.md"), "# Memory\n", "utf8");
+    fs.writeFileSync(path.join(ws, ".orchestrator", "NEXT_TASK.md"), "# Task 1\n", "utf8");
+    fs.writeFileSync(path.join(ws, ".orchestrator", "HANDOUT.md"), "# Initial Handout\n", "utf8");
+
+    const parsed = parseApplyResult(
+      {
+        content: [{ type: "text", text: "Status: CONTINUE\nAppliedCount: 1\nVerifyStatus: UNKNOWN" }],
+      },
+      { verifyRequested: true }
+    );
+    expect(parsed.verifyPassed).toBe(false);
+    expect(parsed.shouldStop).toBe(true);
+    expect(parsed.shouldHalt).toBe(true);
+    expect(parsed.haltReason).toBe("VERIFY_UNKNOWN_WITH_VERIFY_CMD");
+
+    let thinkCalls = 0;
+    const mockClient: McpClientLike = {
+      async callTool({ name }) {
+        if (name === "consult_brain") {
+          thinkCalls += 1;
+          return { content: [{ type: "text", text: "ORCHESTRATOR_STATUS: CONTINUE\nShouldStop: false" }] };
+        }
+        if (name === "consult_brain_apply") {
+          return {
+            content: [{ type: "text", text: "Status: CONTINUE\nAppliedCount: 1\nVerifyStatus: UNKNOWN" }],
+          };
+        }
+        throw new Error(`Unexpected tool: ${name}`);
+      },
+    };
+
+    const cfg = parseRunnerArgs(["--workspace", ws, "--verify", "bun run test", "--max-turns", "5"]);
+    const exitCode = await runHeadlessLoop(cfg, mockClient, new Map(), { log: () => {} });
+    expect(exitCode).toBe(1);
+    expect(thinkCalls).toBe(1);
+  });
+});
