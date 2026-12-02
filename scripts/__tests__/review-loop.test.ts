@@ -6,10 +6,13 @@ import { buildConsultBrainSystemPrompt, buildConsultBrainUserPrompt } from "../b
 import { computeSettingsRestartRequired, selectReviewComboTargets } from "../control-panel.ts";
 import { renderControlPanelHtml } from "../control-panel-ui.ts";
 import {
+  collectCommitReviewBatches,
   collectCommitReviewBundle,
   evaluateUnanimousDoneGate,
   extractReviewCommitSha,
+  getGitWorkingTreeStatus,
   normalizeGitHubCommitUrl,
+  parseReviewMetadata,
   parseReviewSummary,
 } from "../lib/git-review.ts";
 import { DEFAULT_BRAIN_SETTINGS, normalizeBrainSettings, saveBrainSettings } from "../lib/settings.ts";
@@ -263,7 +266,7 @@ describe("Phase 37: REVIEW.md placeholder parser & unanimous DONE gate", () => {
       evaluateUnanimousDoneGate(
         "DONE",
         { verdict: "APPROVED", p0Count: 0, p1Count: 0, commitSha: sha },
-        { expectedCommitSha: sha }
+        { expectedCommitSha: sha, workingTreeClean: true, reviewComplete: true }
       )
     ).toEqual({ effectiveStatus: "DONE", doneBlockedByReview: false, reason: null });
 
@@ -271,7 +274,7 @@ describe("Phase 37: REVIEW.md placeholder parser & unanimous DONE gate", () => {
       evaluateUnanimousDoneGate(
         "DONE",
         { verdict: "APPROVE_WITH_NOTES", p0Count: 0, p1Count: 0, commitSha: sha },
-        { expectedCommitSha: "a238e1c" }
+        { expectedCommitSha: "a238e1c", workingTreeClean: true, reviewComplete: true }
       )
     ).toEqual({ effectiveStatus: "DONE", doneBlockedByReview: false, reason: null });
 
@@ -337,5 +340,117 @@ describe("Phase 37: REVIEW.md placeholder parser & unanimous DONE gate", () => {
       doneBlockedByReview: false,
       reason: null,
     });
+  });
+});
+
+describe("Phase 39: strict verdict parsing, diff batching, and clean-tree gate", () => {
+  test("rejects negated verdicts, prose substrings, and conflicting verdict lines", () => {
+    expect(
+      parseReviewSummary("## Verdict\nThe change is NOT APPROVED.\nAPPROVE_WITH_NOTES would be wrong.").verdict
+    ).toBe("UNKNOWN");
+    expect(parseReviewSummary("Verdict: NOT APPROVED").verdict).toBe("UNKNOWN");
+    expect(parseReviewSummary("## Verdict\nThis cannot be APPROVED until fixed.").verdict).toBe("UNKNOWN");
+    expect(parseReviewSummary("Verdict: APPROVE\nVerdict: CHANGES_REQUESTED").verdict).toBe("UNKNOWN");
+
+    expect(parseReviewSummary("Verdict: APPROVE").verdict).toBe("APPROVE");
+    expect(parseReviewSummary("## Verdict\nAPPROVE_WITH_NOTES").verdict).toBe("APPROVE_WITH_NOTES");
+    expect(parseReviewSummary("## Verdict\nCHANGES_REQUESTED").verdict).toBe("CHANGES_RECOMMENDED");
+    expect(parseReviewSummary('```json\n{"verdict":"APPROVE_WITH_NOTES"}\n```').verdict).toBe("APPROVE_WITH_NOTES");
+  });
+
+  test("parseReviewMetadata and evaluateUnanimousDoneGate reject incomplete or truncated reviews", () => {
+    const sha = "a238e1cee5c0650aea5d2f917615a14d3c894a11";
+    const incompleteMd = [
+      `Commit: ${sha}`,
+      "ReviewComplete: false",
+      "ReviewedFiles: 2/5",
+      "Truncated: true",
+      "Verdict: APPROVE",
+    ].join("\n");
+    const meta = parseReviewMetadata(incompleteMd);
+    expect(meta).toEqual({
+      reviewComplete: false,
+      reviewedFileCount: 2,
+      totalFileCount: 5,
+      truncated: true,
+      commitSha: sha,
+    });
+
+    const blockedIncomplete = evaluateUnanimousDoneGate(
+      "DONE",
+      { verdict: "APPROVE", p0Count: 0, p1Count: 0, ...meta },
+      { expectedCommitSha: sha, workingTreeClean: true, requireReview: true }
+    );
+    expect(blockedIncomplete.effectiveStatus).toBe("CONTINUE");
+    expect(blockedIncomplete.doneBlockedByReview).toBe(true);
+
+    const blockedPartialFiles = evaluateUnanimousDoneGate(
+      "DONE",
+      {
+        verdict: "APPROVE",
+        p0Count: 0,
+        p1Count: 0,
+        commitSha: sha,
+        reviewComplete: true,
+        truncated: false,
+        reviewedFileCount: 3,
+        totalFileCount: 5,
+      },
+      { expectedCommitSha: sha, workingTreeClean: true, requireReview: true }
+    );
+    expect(blockedPartialFiles.effectiveStatus).toBe("CONTINUE");
+    expect(blockedPartialFiles.doneBlockedByReview).toBe(true);
+
+    const blockedDirty = evaluateUnanimousDoneGate(
+      "DONE",
+      {
+        verdict: "APPROVE",
+        p0Count: 0,
+        p1Count: 0,
+        commitSha: sha,
+        reviewComplete: true,
+        truncated: false,
+        reviewedFileCount: 5,
+        totalFileCount: 5,
+      },
+      { expectedCommitSha: sha, workingTreeClean: false, requireReview: true }
+    );
+    expect(blockedDirty.effectiveStatus).toBe("CONTINUE");
+    expect(blockedDirty.doneBlockedByReview).toBe(true);
+  });
+
+  test("collectCommitReviewBatches splits multi-file commits and getGitWorkingTreeStatus enforces clean tree", () => {
+    const repoDir = fs.mkdtempSync(path.join(process.cwd(), ".tmp-phase39-git-"));
+    tempDirs.push(repoDir);
+
+    const run = (args: string[]) =>
+      spawnSync("git", args, { cwd: repoDir, shell: false, encoding: "utf8" });
+
+    expect(run(["init"]).status).toBe(0);
+    run(["config", "user.email", "test@example.com"]);
+    run(["config", "user.name", "Test User"]);
+
+    fs.writeFileSync(path.join(repoDir, "a.ts"), "export const a = " + "'x'".repeat(30) + ";\n", "utf8");
+    fs.writeFileSync(path.join(repoDir, "b.ts"), "export const b = " + "'y'".repeat(30) + ";\n", "utf8");
+    fs.writeFileSync(path.join(repoDir, "c.ts"), "export const c = " + "'z'".repeat(30) + ";\n", "utf8");
+    expect(run(["add", "a.ts", "b.ts", "c.ts"]).status).toBe(0);
+    expect(run(["commit", "-m", "feat: three files"]).status).toBe(0);
+
+    const batchBundle = collectCommitReviewBatches(repoDir, "HEAD", { maxDiffChars: 220 });
+    expect(batchBundle.totalFileCount).toBe(3);
+    expect(batchBundle.batches.length).toBeGreaterThanOrEqual(2);
+    expect(batchBundle.batches.flatMap((b) => b.files).sort()).toEqual(["a.ts", "b.ts", "c.ts"]);
+    expect(batchBundle.truncated).toBe(false);
+
+    // Only .orchestrator/ changes -> still clean
+    fs.mkdirSync(path.join(repoDir, ".orchestrator"), { recursive: true });
+    fs.writeFileSync(path.join(repoDir, ".orchestrator", "REVIEW.md"), "ok\n", "utf8");
+    expect(getGitWorkingTreeStatus(repoDir).clean).toBe(true);
+
+    // Non-.orchestrator/ modification -> dirty
+    fs.writeFileSync(path.join(repoDir, "a.ts"), "export const a = 'dirty';\n", "utf8");
+    const dirty = getGitWorkingTreeStatus(repoDir);
+    expect(dirty.clean).toBe(false);
+    expect(dirty.dirtyPaths).toContain("a.ts");
   });
 });

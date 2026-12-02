@@ -9,9 +9,12 @@ import { loadBrainSettings } from "./lib/settings.ts";
 import {
   buildReviewerSystemPrompt,
   buildReviewerUserPrompt,
+  collectCommitReviewBatches,
   collectCommitReviewBundle,
   evaluateUnanimousDoneGate,
   extractReviewCommitSha,
+  getGitWorkingTreeStatus,
+  parseReviewMetadata,
   parseReviewSummary,
 } from "./lib/git-review.ts";
 
@@ -1415,9 +1418,12 @@ server.registerTool(
 
     const parsedStatus = parseOrchestratorStatus(generatedPrompt);
     const reviewSummary = reviewContent ? parseReviewSummary(reviewContent) : null;
-    const reviewSha = reviewContent ? extractReviewCommitSha(reviewContent) : null;
+    const reviewMeta = reviewContent ? parseReviewMetadata(reviewContent) : null;
+    const reviewSha = reviewMeta?.commitSha ?? (reviewContent ? extractReviewCommitSha(reviewContent) : null);
     const requireReview = Boolean(brainSettings.review?.enabled);
     let headSha = "";
+    let workingTreeClean = false;
+    let dirtyPaths: string[] = [];
     if (requireReview) {
       const headProc = spawnSync("git", ["rev-parse", "--verify", "HEAD^{commit}"], {
         cwd: targetRoot,
@@ -1426,23 +1432,42 @@ server.registerTool(
       if (headProc.status === 0 && headProc.stdout?.trim()) {
         headSha = headProc.stdout.trim();
       }
+      const treeStatus = getGitWorkingTreeStatus(targetRoot);
+      workingTreeClean = treeStatus.clean;
+      dirtyPaths = treeStatus.dirtyPaths;
     }
     const gate =
       parsedStatus === "INVALID_OR_MISSING"
         ? { effectiveStatus: parsedStatus, doneBlockedByReview: false, reason: null }
         : evaluateUnanimousDoneGate(
             parsedStatus,
-            reviewSummary ? { ...reviewSummary, commitSha: reviewSha } : null,
+            reviewSummary
+              ? {
+                  ...reviewSummary,
+                  commitSha: reviewSha,
+                  reviewComplete: reviewMeta?.reviewComplete ?? false,
+                  truncated: reviewMeta?.truncated ?? false,
+                  reviewedFileCount: reviewMeta?.reviewedFileCount ?? null,
+                  totalFileCount: reviewMeta?.totalFileCount ?? null,
+                }
+              : null,
             {
               expectedCommitSha: headSha,
               requireReview,
+              workingTreeClean,
+              reviewComplete: reviewMeta?.reviewComplete ?? false,
+              truncated: reviewMeta?.truncated ?? false,
+              reviewedFileCount: reviewMeta?.reviewedFileCount ?? null,
+              totalFileCount: reviewMeta?.totalFileCount ?? null,
             }
           );
     const effectiveStatus = gate.effectiveStatus as OrchestratorStatus;
     if (gate.doneBlockedByReview) {
+      const dirtyNote =
+        dirtyPaths.length > 0 ? ` (dirty paths: ${dirtyPaths.slice(0, 5).join(", ")})` : "";
       const gatedPrompt =
         generatedPrompt.replace(/\bORCHESTRATOR_STATUS:\s*DONE\b/i, "ORCHESTRATOR_STATUS: CONTINUE") +
-        `\n\n> [Unanimous DONE Gate] Blocked DONE -> CONTINUE: ${gate.reason ?? "review required"}\n`;
+        `\n\n> [Unanimous DONE Gate] Blocked DONE -> CONTINUE: ${gate.reason ?? "review required"}${dirtyNote}\n`;
       await writeFile(nextTaskPath, gatedPrompt, "utf8");
     }
     const guardrail = evaluateStopGuardrail(effectiveStatus, turn, maxTurns);
@@ -1477,6 +1502,9 @@ server.registerTool(
         doneBlockedByReview: gate.doneBlockedByReview,
         gateReason: gate.reason,
         reviewVerdict: reviewSummary?.verdict ?? null,
+        reviewComplete: reviewMeta?.reviewComplete ?? false,
+        workingTreeClean,
+        dirtyPathsCount: dirtyPaths.length,
         p0Count: reviewSummary?.p0Count ?? 0,
         p1Count: reviewSummary?.p1Count ?? 0,
         shouldStop: guardrail.shouldStop,
@@ -1868,10 +1896,9 @@ server.registerTool(
       };
     }
 
-    let bundle;
+    let batchBundle;
     try {
-      bundle = collectCommitReviewBundle(targetRoot, {
-        commitRef,
+      batchBundle = collectCommitReviewBatches(targetRoot, commitRef, {
         maxDiffChars: maxDiffChars ?? brainSettings.review.maxDiffChars,
       });
     } catch (err) {
@@ -1885,23 +1912,25 @@ server.registerTool(
             type: "text" as const,
             text: [
               `ReviewStatus: DRY_RUN`,
-              `SHA: ${bundle.sha}`,
-              `ShortSha: ${bundle.shortSha}`,
-              `Subject: ${bundle.subject}`,
-              `ChangedFilesCount: ${bundle.changedFiles.length}`,
-              `DiffChars: ${bundle.totalDiffChars}`,
-              `Truncated: ${bundle.truncated}`,
+              `SHA: ${batchBundle.sha}`,
+              `ShortSha: ${batchBundle.shortSha}`,
+              `Subject: ${batchBundle.subject}`,
+              `ChangedFilesCount: ${batchBundle.totalFileCount}`,
+              `BatchesCount: ${batchBundle.batches.length}`,
+              `OversizedFiles: ${batchBundle.oversizedFiles.length}`,
+              `Truncated: ${batchBundle.truncated}`,
             ].join("\n"),
           },
         ],
         structuredContent: {
           reviewStatus: "DRY_RUN",
-          sha: bundle.sha,
-          shortSha: bundle.shortSha,
-          subject: bundle.subject,
-          changedFilesCount: bundle.changedFiles.length,
-          diffChars: bundle.totalDiffChars,
-          truncated: bundle.truncated,
+          sha: batchBundle.sha,
+          shortSha: batchBundle.shortSha,
+          subject: batchBundle.subject,
+          changedFilesCount: batchBundle.totalFileCount,
+          batchesCount: batchBundle.batches.length,
+          oversizedFiles: batchBundle.oversizedFiles,
+          truncated: batchBundle.truncated,
         },
       };
     }
@@ -1913,32 +1942,110 @@ server.registerTool(
         content: [
           {
             type: "text" as const,
-            text: `ReviewStatus: UNAVAILABLE\nSHA: ${bundle.sha}\nReason: OmniRoute API key missing`,
+            text: `ReviewStatus: UNAVAILABLE\nSHA: ${batchBundle.sha}\nReason: OmniRoute API key missing`,
           },
         ],
         structuredContent: {
           reviewStatus: "UNAVAILABLE",
-          sha: bundle.sha,
+          sha: batchBundle.sha,
           reason: "OmniRoute API key missing",
         },
       };
     }
 
     try {
-      const streamed = await streamOmniRouteCompletion({
-        baseUrl,
-        apiKey: rawKey,
-        model: targetModel,
-        messages: [
-          { role: "system", content: buildReviewerSystemPrompt() },
-          { role: "user", content: buildReviewerUserPrompt(bundle) },
-        ],
-        timeoutMs: brainSettings.review.timeoutSec * 1000,
-        heartbeatMs: brainSettings.execution.mcpProgressHeartbeatMs,
-        extra: extra as McpExtraContext,
-      });
+      const verdictRank = (v: string): number => {
+        const up = v.toUpperCase();
+        if (up === "CHANGES_RECOMMENDED" || up === "CHANGES_REQUESTED") return 3;
+        if (up === "UNKNOWN") return 2;
+        if (up === "APPROVE_WITH_NOTES") return 1;
+        if (up === "APPROVE" || up === "APPROVED") return 0;
+        return 2;
+      };
 
-      const parsed = parseReviewSummary(streamed.text);
+      let routedModel = targetModel;
+      let totalP0 = 0;
+      let totalP1 = 0;
+      let totalP2 = 0;
+      let worstVerdict = batchBundle.batches.length === 0 ? "APPROVE" : "APPROVE";
+      let worstRank = -1;
+      let batchFailed = false;
+      const reviewedFiles = new Set<string>();
+      const batchSections: string[] = [];
+
+      for (const batch of batchBundle.batches) {
+        const batchUserPrompt = [
+          `## Commit Metadata`,
+          `- **SHA**: ${batchBundle.sha} (${batchBundle.shortSha})`,
+          `- **Subject**: ${batchBundle.subject}`,
+          `- **Date**: ${batchBundle.date}`,
+          `- **Batch**: ${batch.batchIndex}/${batch.totalBatches}`,
+          ...(batchBundle.commitUrl ? [`- **Reference URL (metadata only)**: ${batchBundle.commitUrl}`] : []),
+          "",
+          `## Files in This Batch (${batch.files.length})`,
+          batch.files.join("\n"),
+          "",
+          `## Unified Diff`,
+          "```diff",
+          batch.diff || "(empty diff)",
+          "```",
+        ].join("\n");
+
+        const streamed = await streamOmniRouteCompletion({
+          baseUrl,
+          apiKey: rawKey,
+          model: targetModel,
+          messages: [
+            { role: "system", content: buildReviewerSystemPrompt() },
+            { role: "user", content: batchUserPrompt },
+          ],
+          timeoutMs: brainSettings.review.timeoutSec * 1000,
+          heartbeatMs: brainSettings.execution.mcpProgressHeartbeatMs,
+          extra: extra as McpExtraContext,
+        });
+
+        routedModel = streamed.model;
+        const parsedBatch = parseReviewSummary(streamed.text);
+        totalP0 += parsedBatch.p0Count;
+        totalP1 += parsedBatch.p1Count;
+        totalP2 += parsedBatch.p2Count;
+
+        const r = verdictRank(parsedBatch.verdict);
+        if (r > worstRank) {
+          worstRank = r;
+          worstVerdict = parsedBatch.verdict;
+        }
+        if (parsedBatch.verdict === "UNKNOWN") {
+          batchFailed = true;
+        } else {
+          for (const f of batch.files) {
+            if (!batchBundle.oversizedFiles.includes(f)) {
+              reviewedFiles.add(f);
+            }
+          }
+        }
+
+        batchSections.push(
+          batch.totalBatches > 1
+            ? `### Batch ${batch.batchIndex}/${batch.totalBatches} (${batch.files.join(", ")})\n${streamed.text.trim()}`
+            : streamed.text.trim()
+        );
+      }
+
+      const reviewedFileCount = reviewedFiles.size;
+      const totalFileCount = batchBundle.totalFileCount;
+      const reviewComplete =
+        !batchBundle.truncated &&
+        !batchFailed &&
+        reviewedFileCount >= totalFileCount;
+      const reviewStatus = reviewComplete ? "COMPLETED" : "INCOMPLETE";
+      const finalVerdict =
+        batchBundle.batches.length === 0
+          ? "APPROVE"
+          : !reviewComplete && (worstVerdict === "APPROVE" || worstVerdict === "APPROVE_WITH_NOTES")
+          ? "UNKNOWN"
+          : worstVerdict;
+
       const stamp = new Date().toISOString().replace(/[:.]/g, "-");
       const reviewPath = resolveSafeOrchestratorPath(targetRoot, ".orchestrator/REVIEW.md");
       const historyPath = resolveSafeOrchestratorPath(targetRoot, `.orchestrator/history/REVIEW-${stamp}.md`);
@@ -1946,13 +2053,18 @@ server.registerTool(
 
       const doc = [
         `# Independent Commit Review`,
-        `- **Commit**: \`${bundle.sha}\` (${bundle.shortSha}) — ${bundle.subject}`,
-        `- **Model**: \`${streamed.model}\``,
+        `Commit: ${batchBundle.sha}`,
+        `ReviewComplete: ${reviewComplete}`,
+        `ReviewedFiles: ${reviewedFileCount}/${totalFileCount}`,
+        `Truncated: ${batchBundle.truncated}`,
+        `Verdict: ${finalVerdict}`,
+        `- **Commit**: \`${batchBundle.sha}\` (${batchBundle.shortSha}) — ${batchBundle.subject}`,
+        `- **Model**: \`${routedModel}\``,
         `- **Timestamp**: ${new Date().toISOString()}`,
-        `- **Verdict**: ${parsed.verdict} (P0: ${parsed.p0Count}, P1: ${parsed.p1Count}, P2: ${parsed.p2Count})`,
-        ...(bundle.commitUrl ? [`- **URL**: ${bundle.commitUrl}`] : []),
+        `- **Summary**: ${finalVerdict} (P0: ${totalP0}, P1: ${totalP1}, P2: ${totalP2})`,
+        ...(batchBundle.commitUrl ? [`- **URL**: ${batchBundle.commitUrl}`] : []),
         "",
-        streamed.text.trim(),
+        ...batchSections,
         "",
       ].join("\n");
 
@@ -1964,23 +2076,30 @@ server.registerTool(
           {
             type: "text" as const,
             text: [
-              `ReviewStatus: COMPLETED`,
-              `SHA: ${bundle.sha}`,
-              `Model: ${streamed.model}`,
-              `Verdict: ${parsed.verdict}`,
-              `P0: ${parsed.p0Count}, P1: ${parsed.p1Count}, P2: ${parsed.p2Count}`,
+              `ReviewStatus: ${reviewStatus}`,
+              `SHA: ${batchBundle.sha}`,
+              `Model: ${routedModel}`,
+              `ReviewComplete: ${reviewComplete}`,
+              `ReviewedFiles: ${reviewedFileCount}/${totalFileCount}`,
+              `Truncated: ${batchBundle.truncated}`,
+              `Verdict: ${finalVerdict}`,
+              `P0: ${totalP0}, P1: ${totalP1}, P2: ${totalP2}`,
               `ReviewPath: .orchestrator/REVIEW.md`,
             ].join("\n"),
           },
         ],
         structuredContent: {
-          reviewStatus: "COMPLETED",
-          sha: bundle.sha,
-          model: streamed.model,
-          verdict: parsed.verdict,
-          p0Count: parsed.p0Count,
-          p1Count: parsed.p1Count,
-          p2Count: parsed.p2Count,
+          reviewStatus,
+          sha: batchBundle.sha,
+          model: routedModel,
+          reviewComplete,
+          reviewedFileCount,
+          totalFileCount,
+          truncated: batchBundle.truncated,
+          verdict: finalVerdict,
+          p0Count: totalP0,
+          p1Count: totalP1,
+          p2Count: totalP2,
           reviewPath: ".orchestrator/REVIEW.md",
         },
       };
@@ -1990,12 +2109,12 @@ server.registerTool(
         content: [
           {
             type: "text" as const,
-            text: `ReviewStatus: UNAVAILABLE\nSHA: ${bundle.sha}\nReason: ${reason}`,
+            text: `ReviewStatus: UNAVAILABLE\nSHA: ${batchBundle.sha}\nReason: ${reason}`,
           },
         ],
         structuredContent: {
           reviewStatus: "UNAVAILABLE",
-          sha: bundle.sha,
+          sha: batchBundle.sha,
           reason,
         },
       };

@@ -4,7 +4,13 @@ import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { resolveSafeOrchestratorPath } from "./brain-mcp.ts";
-import { evaluateUnanimousDoneGate, extractReviewCommitSha, parseReviewSummary } from "./lib/git-review.ts";
+import {
+  evaluateUnanimousDoneGate,
+  extractReviewCommitSha,
+  getGitWorkingTreeStatus,
+  parseReviewMetadata,
+  parseReviewSummary,
+} from "./lib/git-review.ts";
 import { loadBrainSettings, normalizeLimitValue, type BrainSettings, type LimitValue } from "./lib/settings.ts";
 
 export const DEFAULT_MAX_TURNS = 10;
@@ -376,8 +382,16 @@ function checkRunnerReviewGate(workspace: string, requireReview: boolean) {
   }
   const reviewPath = path.join(workspace, ".orchestrator", "REVIEW.md");
   const reviewContent = fs.existsSync(reviewPath) ? fs.readFileSync(reviewPath, "utf8") : "";
+  const reviewMeta = reviewContent ? parseReviewMetadata(reviewContent) : null;
   const reviewSummary = reviewContent
-    ? { ...parseReviewSummary(reviewContent), commitSha: extractReviewCommitSha(reviewContent) }
+    ? {
+        ...parseReviewSummary(reviewContent),
+        commitSha: reviewMeta?.commitSha ?? extractReviewCommitSha(reviewContent),
+        reviewComplete: reviewMeta?.reviewComplete ?? false,
+        truncated: reviewMeta?.truncated ?? false,
+        reviewedFileCount: reviewMeta?.reviewedFileCount ?? null,
+        totalFileCount: reviewMeta?.totalFileCount ?? null,
+      }
     : null;
   let headSha = "";
   try {
@@ -393,9 +407,15 @@ function checkRunnerReviewGate(workspace: string, requireReview: boolean) {
   } catch {
     // Non-git workspace
   }
+  const treeStatus = getGitWorkingTreeStatus(workspace);
   return evaluateUnanimousDoneGate("DONE", reviewSummary, {
     expectedCommitSha: headSha,
     requireReview: true,
+    workingTreeClean: treeStatus.clean,
+    reviewComplete: reviewMeta?.reviewComplete ?? false,
+    truncated: reviewMeta?.truncated ?? false,
+    reviewedFileCount: reviewMeta?.reviewedFileCount ?? null,
+    totalFileCount: reviewMeta?.totalFileCount ?? null,
   });
 }
 
