@@ -835,7 +835,7 @@ async function buildStatusPayload(): Promise<Record<string, unknown>> {
         fetch(`http://127.0.0.1:${OMNIROUTE_PORT}/api/combos`, { headers: { cookie }, signal: AbortSignal.timeout(2500) }),
         fetch(`http://127.0.0.1:${OMNIROUTE_PORT}/api/usage/history`, { headers: { cookie }, signal: AbortSignal.timeout(2500) }),
         fetch(`http://127.0.0.1:${OMNIROUTE_PORT}/api/providers`, { headers: { cookie }, signal: AbortSignal.timeout(2500) }),
-        chatgptConnected || existsSync(MCP_BRIDGE_PATH)
+        existsSync(MCP_BRIDGE_PATH)
           ? fetchModels(`http://127.0.0.1:${OMNIROUTE_PORT}/v1/models`, bridgeKey || undefined)
           : Promise.resolve([] as string[]),
       ]);
