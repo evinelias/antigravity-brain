@@ -320,13 +320,19 @@ async function getGeminiWebClientKey(): Promise<string> {
 
 async function fetchModels(url: string, apiKey?: string, cookie?: string): Promise<string[]> {
   try {
+    const parseModels = async (res: Response): Promise<string[]> => {
+      const data = (await res.json()) as { data?: Array<{ id?: string }> };
+      return (data.data || []).map((m) => m.id || "").filter(Boolean);
+    };
+    if (cookie) {
+      const cookieRes = await fetch(url, { headers: { cookie }, signal: AbortSignal.timeout(3000) });
+      if (cookieRes.ok) return await parseModels(cookieRes);
+    }
     const headers: Record<string, string> = {};
     if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
-    if (cookie) headers.cookie = cookie;
     const res = await fetch(url, { headers, signal: AbortSignal.timeout(3000) });
     if (!res.ok) return [];
-    const data = (await res.json()) as { data?: Array<{ id?: string }> };
-    return (data.data || []).map((m) => m.id || "").filter(Boolean);
+    return await parseModels(res);
   } catch {
     return [];
   }
