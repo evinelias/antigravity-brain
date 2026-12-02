@@ -261,7 +261,18 @@ async function ensureMcpBridgeKey(): Promise<boolean> {
     const existingKey = (keysData.keys || []).find((k) => k.name === "antigravity-mcp");
 
     if (existingKey && existingBridge?.apiKey) {
-      return true;
+      const checkRes = await fetch(`http://127.0.0.1:${OMNIROUTE_PORT}/v1/models`, {
+        headers: { Authorization: `Bearer ${existingBridge.apiKey}` },
+        signal: AbortSignal.timeout(3000),
+      });
+      if (checkRes.ok) {
+        return true;
+      }
+      await fetch(`http://127.0.0.1:${OMNIROUTE_PORT}/api/keys/${encodeURIComponent(existingKey.id)}`, {
+        method: "DELETE",
+        headers: { cookie },
+        signal: AbortSignal.timeout(5000),
+      }).catch(() => {});
     }
 
     const createRes = await fetch(`http://127.0.0.1:${OMNIROUTE_PORT}/api/keys`, {
