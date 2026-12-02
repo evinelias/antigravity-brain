@@ -377,7 +377,11 @@ export function renderUiClientScript(defaultSettingsJson: string): string {
     setChip('chipGw', gwUp, 'Gemini Web :8083 ' + (gwUp ? 'OK' : 'DOWN'));
     if (el('generatedBadge')) el('generatedBadge').textContent = 'updated: ' + (d.generatedAt ? new Date(d.generatedAt).toLocaleTimeString() : '--');
 
-    var banner = el('heroBanner'), btn = el('heroBtn'), secBtn = el('heroSecondaryBtn'), readyCues = el('heroReadyCues');
+    var rev = d.brainReview || {}, revConn = Boolean(rev.connected), revEnabled = Boolean(rev.enabled), revReady = rev.routingState === 'READY';
+    var needsReviewSync = revConn && revEnabled && !revReady;
+    var needsFixAll = (gwAuth && !step2Done) || needsReviewSync;
+    var banner = el('heroBanner'), btn = el('heroBtn'), secBtn = el('heroSecondaryBtn'), readyCues = el('heroReadyCues'), fixAllBtn = el('btnFixAll');
+    if (fixAllBtn) fixAllBtn.className = 'btn-hero' + (needsFixAll ? '' : ' hidden');
     if (banner && btn && secBtn && readyCues) {
       banner.className = 'hero glass'; btn.className = 'btn-hero'; secBtn.className = 'btn-ghost hidden'; readyCues.className = 'actions hidden';
       if (!gwAuth && !gwPending) {
@@ -388,18 +392,20 @@ export function renderUiClientScript(defaultSettingsJson: string): string {
         el('heroKicker').textContent = 'Next Step · 1b of 2'; el('heroTitle').textContent = 'Step 1b: Save Gemini Web Session';
         el('heroHelper').textContent = 'After signing in, click Save Session to connect.'; btn.textContent = 'Save Session'; secBtn.className = 'btn-ghost';
         currentHeroAction = function () { window.postAction('/api/login/gemini-web/capture', 'Save Session & Connect', 'gwMsg'); };
-      } else if (!step2Done) {
-        el('heroKicker').textContent = 'Next Step · 2 of 2'; el('heroTitle').textContent = 'Step 2: Sync Orchestrator Routing';
-        el('heroHelper').textContent = 'Sync brain-combo and verify OmniRoute and MCP Bridge readiness.'; btn.textContent = 'Sync brain-combo';
-        currentHeroAction = function () { window.postAction('/api/sync-combo', 'Sync brain-combo', 'brainOutput'); };
+      } else if (!step2Done || needsReviewSync) {
+        el('heroKicker').textContent = needsReviewSync ? 'Sync Needed' : 'Next Step · 2 of 2';
+        el('heroTitle').textContent = needsReviewSync ? 'Sync ChatGPT Reviewer (brain-review)' : 'Step 2: Sync Orchestrator Routing';
+        el('heroHelper').textContent = 'One-click fix: start any stopped services, sync brain-combo / brain-review, and verify MCP Bridge.';
+        btn.className = 'btn-hero hidden';
+        currentHeroAction = null;
       } else {
         banner.className = 'hero glass hero-ready'; el('heroKicker').textContent = 'Stack Ready'; el('heroTitle').textContent = 'All Ready!';
         el('heroHelper').textContent = 'Gemini Web and OmniRoute are online. Start working with your orchestrator:';
         btn.className = 'btn-hero hidden'; readyCues.className = 'actions'; currentHeroAction = null;
       }
     }
-
-    var rev = d.brainReview || {}, revConn = Boolean(rev.connected), revEnabled = Boolean(rev.enabled), revReady = rev.routingState === 'READY';
+    var syncRevBtn = el('btnSyncRevOverview');
+    if (syncRevBtn) syncRevBtn.className = 'btn-primary' + (needsReviewSync ? '' : ' hidden');
     setStepVisual('stepCard1', 'stepNum1', 1, step1Done ? 'done' : 'active');
     setStepVisual('stepCardRev', 'stepNumRev', 2, (revConn && (!revEnabled || revReady)) ? 'done' : (revConn ? 'active' : 'pending'));
     setStepVisual('stepCard2', 'stepNum2', 3, step2Done ? 'done' : (step1Done ? 'active' : 'pending'));

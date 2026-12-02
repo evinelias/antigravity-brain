@@ -318,10 +318,11 @@ async function getGeminiWebClientKey(): Promise<string> {
   }
 }
 
-async function fetchModels(url: string, apiKey?: string): Promise<string[]> {
+async function fetchModels(url: string, apiKey?: string, cookie?: string): Promise<string[]> {
   try {
     const headers: Record<string, string> = {};
     if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+    if (cookie) headers.cookie = cookie;
     const res = await fetch(url, { headers, signal: AbortSignal.timeout(3000) });
     if (!res.ok) return [];
     const data = (await res.json()) as { data?: Array<{ id?: string }> };
@@ -599,7 +600,7 @@ async function syncBrainCombo(): Promise<{ ok: boolean; models: string[]; messag
             const bridge = JSON.parse(readFileSync(MCP_BRIDGE_PATH, "utf8")) as { apiKey?: string };
             bridgeKey = bridge.apiKey || "";
           }
-          const omniModels = await fetchModels(`http://127.0.0.1:${OMNIROUTE_PORT}/v1/models`, bridgeKey || undefined);
+          const omniModels = await fetchModels(`http://127.0.0.1:${OMNIROUTE_PORT}/v1/models`, bridgeKey || undefined, cookie);
           reviewTargets = selectReviewComboTargets(omniModels, settings.review.reviewerModel, 3);
         } catch { /* ignore */ }
         if (reviewTargets.length > 0) {
@@ -996,9 +997,7 @@ async function buildStatusPayload(): Promise<Record<string, unknown>> {
         fetch(`http://127.0.0.1:${OMNIROUTE_PORT}/api/combos`, { headers: { cookie }, signal: AbortSignal.timeout(2500) }),
         fetch(`http://127.0.0.1:${OMNIROUTE_PORT}/api/usage/history`, { headers: { cookie }, signal: AbortSignal.timeout(2500) }),
         fetch(`http://127.0.0.1:${OMNIROUTE_PORT}/api/providers`, { headers: { cookie }, signal: AbortSignal.timeout(2500) }),
-        existsSync(MCP_BRIDGE_PATH)
-          ? fetchModels(`http://127.0.0.1:${OMNIROUTE_PORT}/v1/models`, bridgeKey || undefined)
-          : Promise.resolve([] as string[]),
+        fetchModels(`http://127.0.0.1:${OMNIROUTE_PORT}/v1/models`, bridgeKey || undefined, cookie),
       ]);
       const provMap = new Map<string, string>();
       let chatgptConnected = false;
@@ -1564,6 +1563,23 @@ function startChatgptCallbackServer(opts: {
       await ensureOmnirouteRunning();
       await ensureMcpBridgeKey();
       const result = await syncBrainCombo();
+      statusCache = null;
+      return Response.json(
+        { ...result, ...(result.ok ? {} : { error: result.message }) },
+        { status: result.ok ? 200 : 400 }
+      );
+    }
+
+    if (req.method === "POST" && url.pathname === "/api/fix-all") {
+      const settings = loadBrainSettings(WORKSPACE_ROOT);
+      const enabled = resolveEnabledProviders(settings);
+      await ensureOmnirouteRunning();
+      if (enabled.geminiWeb) {
+        await ensureGeminiWebRunning();
+      }
+      await ensureMcpBridgeKey();
+      const result = await syncBrainCombo();
+      statusCache = null;
       return Response.json(
         { ...result, ...(result.ok ? {} : { error: result.message }) },
         { status: result.ok ? 200 : 400 }

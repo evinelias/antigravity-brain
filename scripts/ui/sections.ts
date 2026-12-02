@@ -54,6 +54,7 @@ export function renderOverviewView(): string {
       </div>
       <div class="actions">
         <button id="heroBtn" class="btn-hero" onclick="runHeroAction()">Checking...</button>
+        <button id="btnFixAll" class="btn-hero hidden" onclick="postAction('/api/fix-all', 'Fix All Issues', 'brainOutput')">Fix All Issues</button>
         <button id="heroSecondaryBtn" class="btn-ghost hidden" onclick="postAction('/api/login/gemini-web/open', 'Re-open Google Login', 'gwMsg')">Re-open Login Window</button>
       </div>
     </section>
@@ -78,7 +79,10 @@ export function renderOverviewView(): string {
           <span id="chipRevAuth" class="chip">ChatGPT: Not Connected</span>
           <span id="chipRevCombo" class="chip">brain-review: Disabled</span>
         </div>
-        <div class="btn-row"><button type="button" onclick="postAction('/api/login/chatgpt/open', 'Connect ChatGPT', 'revMsg')">Connect ChatGPT</button></div>
+        <div class="btn-row">
+          <button type="button" onclick="postAction('/api/login/chatgpt/open', 'Connect ChatGPT', 'revMsg')">Connect ChatGPT</button>
+          <button id="btnSyncRevOverview" type="button" class="btn-primary hidden" onclick="postAction('/api/sync-combo', 'Sync brain-review', 'revMsg')">Sync brain-review</button>
+        </div>
       </article>
       <div id="conn23" class="step-conn" aria-hidden="true">&#8594;</div>
       <article id="stepCard2" class="step glass">
