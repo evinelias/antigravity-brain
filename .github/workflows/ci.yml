@@ -1,0 +1,23 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Run unit tests
+        run: bun run test
+
+      - name: Bundle & syntax check
+        run: bun build --no-bundle --target=bun scripts/control-panel.ts scripts/control-panel-ui.ts scripts/setup.ts scripts/brain-mcp.ts scripts/brain-runner.ts scripts/lib/platform.ts scripts/lib/settings.ts --outdir ./.tmp-runtime/check

@@ -78,11 +78,22 @@ The headless runner maintains file-backed memory in `.orchestrator/` (`MEMORY.md
      bun run start   # Start control panel & stack
      bun run status  # Check live service & routing status
      bun run stop    # Cleanly stop all services
+     bun run test    # Run unit tests
      ```
-2. Open **`[http://127.0.0.1:20129](http://127.0.0.1:20129)`** and follow the **1–2–3 Guided Setup** to connect your **Secondary Google Account B** for Gemini Web and AI Studio.
+2. Open **`http://127.0.0.1:20129`** and follow the **1–2–3 Guided Setup** (or open **Customize & Settings** first to choose a single-provider mode) to connect your **Secondary Google Account B**.
 3. Start orchestrating:
-   - **Headless (0% IDE quota)**: Run `bun run scripts/brain-runner.ts --goal "..." --verify "..." --max-turns 10` (defaults to `--max-turns 10`).
+   - **Headless (0% IDE quota)**: Run `bun run scripts/brain-runner.ts --goal "..." --verify "..." --max-turns 10` (defaults to `.omniroute-data/brain-settings.json`, or pass `--max-turns unlimited` / `--max-repair unlimited`).
    - **Inside Antigravity IDE**: Click **Refresh** under **Manage MCP Servers**, then invoke `/brain-orchestrator` in any workspace.
+
+## Customization & Provider Modes
+
+Open the collapsible **Customize & Settings** panel at `http://127.0.0.1:20129` (backed by `GET`/`POST /api/settings` and persisted in `.omniroute-data/brain-settings.json`):
+
+- **Provider Modes**:
+  - `dual`: Use Gemini Web (`8083`) and AI Studio (`2048`) simultaneously with automatic fallback and configurable `thinkPrimary` / `codePrimary` routing.
+  - `web-only`: Sign in to Gemini Web only and route both `brain-think` and `brain-code` through it.
+  - `aistudio-only`: Sign in to AI Studio only and route both `brain-think` and `brain-code` through it.
+- **Model & Limit Controls**: Override `webModel` / `aistudioModel`, set `maxRepairAttempts` (`0+` or `unlimited`, guarded by a no-op circuit breaker) and `runnerMaxTurns` (`1+` or `unlimited`), tune `requestTimeoutSec` (`30–1800`), `aistudioFirstEventTimeoutSec` (`5–120`), `mcpProgressHeartbeatMs` (`1000–30000`), and toggle `workflow.autoPushOnPhaseComplete`.
 
 ## Security & Privacy
 

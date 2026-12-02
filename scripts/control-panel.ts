@@ -741,6 +741,18 @@ export interface ComboRouteStatus {
   reason?: string;
 }
 
+export function computeSettingsRestartRequired(
+  prev: BrainSettings,
+  next: BrainSettings,
+  aistudioOnline: boolean
+): string[] {
+  const restartRequired: string[] = [];
+  if (prev.execution.aistudioFirstEventTimeoutSec !== next.execution.aistudioFirstEventTimeoutSec && aistudioOnline) {
+    restartRequired.push("aistudio2api");
+  }
+  return restartRequired;
+}
+
 export function computeComboRoutingState(
   providers: {
     aistudioReady: boolean;
@@ -1280,14 +1292,11 @@ if (import.meta.main) {
         const settings = saveBrainSettings(body, WORKSPACE_ROOT);
         const enabledProviders = resolveEnabledProviders(settings);
         const resolvedCombos = resolveComboTargets(settings);
-        const restartRequired: string[] = [];
-
+        const aistudioOnline = await isPortListening(AISTUDIO_PORT);
         if (prev.execution.aistudioFirstEventTimeoutSec !== settings.execution.aistudioFirstEventTimeoutSec) {
           ensureAistudioEnv();
-          if (await isPortListening(AISTUDIO_PORT)) {
-            restartRequired.push("aistudio2api");
-          }
         }
+        const restartRequired = computeSettingsRestartRequired(prev, settings, aistudioOnline);
 
         let comboSynced = false;
         if (await isPortListening(OMNIROUTE_PORT)) {

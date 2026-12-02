@@ -218,6 +218,10 @@ export function sanitizeWorkerNote(note?: string): { sanitized: string; flaggedN
   };
 }
 
+export function shouldTripRepairCircuitBreaker(repairChanges: number): boolean {
+  return repairChanges <= 0;
+}
+
 export function evaluateStopGuardrail(
   status: OrchestratorStatus,
   turn?: number,
@@ -1171,7 +1175,7 @@ server.registerTool(
               repairChanges = rfRes.applied.length + rpRes.applied.length;
             }
             if (parsedStatus === "NEED_HUMAN") break;
-            if (repairChanges === 0) {
+            if (shouldTripRepairCircuitBreaker(repairChanges)) {
               verifyOutput = `${verifyOutput}\n[circuit-breaker] Repair attempt ${repairAttempts} applied 0 changes; stopping repair loop.`.trim();
               break;
             }
