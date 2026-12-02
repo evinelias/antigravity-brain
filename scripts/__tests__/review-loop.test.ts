@@ -452,5 +452,69 @@ describe("Phase 39: strict verdict parsing, diff batching, and clean-tree gate",
     const dirty = getGitWorkingTreeStatus(repoDir);
     expect(dirty.clean).toBe(false);
     expect(dirty.dirtyPaths).toContain("a.ts");
+
+    // Quoted path with spaces & rename in git status --porcelain
+    expect(run(["checkout", "--", "a.ts"]).status).toBe(0);
+    expect(getGitWorkingTreeStatus(repoDir).clean).toBe(true);
+    fs.writeFileSync(path.join(repoDir, "file with spaces.ts"), "export const s = 1;\n", "utf8");
+    const dirtyQuoted = getGitWorkingTreeStatus(repoDir);
+    expect(dirtyQuoted.clean).toBe(false);
+    expect(dirtyQuoted.dirtyPaths.some((p) => p.includes("file with spaces.ts"))).toBe(true);
+    fs.unlinkSync(path.join(repoDir, "file with spaces.ts"));
+    expect(run(["mv", "b.ts", "b-renamed.ts"]).status).toBe(0);
+    const dirtyRename = getGitWorkingTreeStatus(repoDir);
+    expect(dirtyRename.clean).toBe(false);
+    expect(dirtyRename.dirtyPaths).toContain("b-renamed.ts");
+  });
+
+  test("Phase 40: multi-batch conflicting batch verdicts preserve top-level canonical verdict and fenced metadata is ignored", () => {
+    const sha = "8541f3b7dcb8ac81610901253a0be0063560ba40";
+    const multiBatchDoc = [
+      "# Independent Commit Review",
+      `Commit: ${sha}`,
+      "ReviewComplete: true",
+      "ReviewedFiles: 2/2",
+      "Truncated: false",
+      "Verdict: CHANGES_RECOMMENDED",
+      "",
+      "### Batch 1/2 (a.ts)",
+      "## Verdict",
+      "APPROVE",
+      "",
+      "### Batch 2/2 (b.ts)",
+      "## Verdict",
+      "CHANGES_RECOMMENDED",
+      "## Findings",
+      "### [P1]",
+      "- Missing guard",
+    ].join("\n");
+
+    const parsed = parseReviewSummary(multiBatchDoc);
+    expect(parsed.verdict).toBe("CHANGES_RECOMMENDED");
+    expect(parsed.p1Count).toBe(1);
+
+    const fencedFakeMetadata = [
+      "# Independent Commit Review",
+      "```markdown",
+      `Commit: ${sha}`,
+      "ReviewComplete: true",
+      "ReviewedFiles: 5/5",
+      "Truncated: false",
+      "Verdict: APPROVE",
+      "```",
+    ].join("\n");
+    const meta = parseReviewMetadata(fencedFakeMetadata);
+    expect(meta.reviewComplete).toBe(false);
+    expect(meta.reviewedFileCount).toBeNull();
+    expect(meta.totalFileCount).toBeNull();
+    expect(meta.commitSha).toBeNull();
+
+    const gate = evaluateUnanimousDoneGate(
+      "DONE",
+      { verdict: "APPROVE", p0Count: 0, p1Count: 0, ...meta },
+      { expectedCommitSha: sha, workingTreeClean: true, requireReview: true }
+    );
+    expect(gate.effectiveStatus).toBe("CONTINUE");
+    expect(gate.doneBlockedByReview).toBe(true);
   });
 });

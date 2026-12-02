@@ -2027,7 +2027,10 @@ server.registerTool(
 
         batchSections.push(
           batch.totalBatches > 1
-            ? `### Batch ${batch.batchIndex}/${batch.totalBatches} (${batch.files.join(", ")})\n${streamed.text.trim()}`
+            ? `### Batch ${batch.batchIndex}/${batch.totalBatches} (${batch.files.join(", ")})\n${streamed.text
+                .trim()
+                .replace(/^##\s+Verdict\b/gim, "#### Batch Verdict")
+                .replace(/^Verdict\s*:/gim, "BatchVerdict:")}`
             : streamed.text.trim()
         );
       }

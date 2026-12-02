@@ -283,7 +283,7 @@ export function collectCommitReviewBatches(
   };
 
   for (const file of files) {
-    const fileDiffRes = runGit(workspaceRoot, ["show", "--format=", "--unified=3", sha, "--", file]);
+    const fileDiffRes = runGit(workspaceRoot, ["show", "--format=", "--unified=3", sha, "--", `:(literal)${file}`]);
     if (!fileDiffRes.ok) {
       throw new Error(`Failed to extract diff for '${file}' in ${shortSha}: ${fileDiffRes.stderr}`);
     }
@@ -509,11 +509,27 @@ function extractStrictJsonVerdicts(markdown: string): string[] {
   return verdicts;
 }
 
+function stripCodeFences(markdown: string): string {
+  const out: string[] = [];
+  let inFence = false;
+  for (const line of markdown.split(/\r?\n/)) {
+    if (/^\s*```/.test(line)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (!inFence) {
+      out.push(line);
+    }
+  }
+  return out.join("\n");
+}
+
 function parseStrictVerdict(markdown: string): string {
   const matchedVerdicts = new Set<string>();
   const lines = markdown.split(/\r?\n/);
   let inCodeFence = false;
   let inVerdictSection = false;
+  let inBatchSection = false;
   let hasNegatedVerdict = false;
 
   for (const line of lines) {
@@ -523,6 +539,15 @@ function parseStrictVerdict(markdown: string): string {
       continue;
     }
     if (inCodeFence) {
+      continue;
+    }
+
+    if (/^###\s+Batch\s+\d+\/\d+\b/i.test(trimmed)) {
+      inBatchSection = true;
+      inVerdictSection = false;
+      continue;
+    }
+    if (inBatchSection) {
       continue;
     }
 
@@ -558,6 +583,7 @@ function parseStrictVerdict(markdown: string): string {
 }
 
 export function extractReviewCommitSha(markdown: string): string | null {
+  const unfenced = stripCodeFences(markdown);
   const patterns = [
     /-\s*\*\*SHA\*\*:\s*`?([0-9a-fA-F]{7,40})`?/i,
     /-\s*\*\*Commit(?:\s+SHA)?\*\*:\s*`?([0-9a-fA-F]{7,40})`?/i,
@@ -565,7 +591,7 @@ export function extractReviewCommitSha(markdown: string): string | null {
     /\b(?:commit|sha)\s*:\s*`?([0-9a-fA-F]{7,40})`?/i,
   ];
   for (const re of patterns) {
-    const match = markdown.match(re);
+    const match = unfenced.match(re);
     if (match?.[1]) {
       return match[1].toLowerCase();
     }
@@ -583,41 +609,42 @@ function parseBooleanValue(raw: string): boolean | null {
 }
 
 export function parseReviewMetadata(markdown: string): ParsedReviewMetadata {
-  const commitSha = extractReviewCommitSha(markdown);
+  const unfenced = stripCodeFences(markdown);
+  const commitSha = extractReviewCommitSha(unfenced);
 
   let explicitComplete: boolean | null = null;
   let explicitTruncated: boolean | null = null;
   let reviewedFileCount: number | null = null;
   let totalFileCount: number | null = null;
 
-  const completeMatch = markdown.match(
+  const completeMatch = unfenced.match(
     /(?:^|\r?\n)\s*(?:[-*]\s*)?(?:\*\*)?(?:Review\s+Complete|reviewComplete)(?:\*\*)?\s*:\s*(?:\*\*)?(true|false|yes|no|complete|incomplete|partial)(?:\*\*)?/i
   );
   if (completeMatch?.[1]) {
     explicitComplete = parseBooleanValue(completeMatch[1]);
   }
 
-  const truncatedMatch = markdown.match(
+  const truncatedMatch = unfenced.match(
     /(?:^|\r?\n)\s*(?:[-*]\s*)?(?:\*\*)?(?:(?:Diff\s+)?Truncated|truncated)(?:\*\*)?\s*:\s*(?:\*\*)?(true|false|yes|no)(?:\*\*)?/i
   );
   if (truncatedMatch?.[1]) {
     explicitTruncated = parseBooleanValue(truncatedMatch[1]);
   }
 
-  const ratioMatch = markdown.match(
+  const ratioMatch = unfenced.match(
     /(?:^|\r?\n)\s*(?:[-*]\s*)?(?:\*\*)?(?:Reviewed\s*Files|Files\s+Reviewed|File\s+Coverage)(?:\*\*)?\s*:\s*(?:\*\*)?(\d+)\s*(?:\/|of)\s*(\d+)(?:\*\*)?/i
   );
   if (ratioMatch?.[1] && ratioMatch?.[2]) {
     reviewedFileCount = Number.parseInt(ratioMatch[1], 10);
     totalFileCount = Number.parseInt(ratioMatch[2], 10);
   } else {
-    const reviewedMatch = markdown.match(
+    const reviewedMatch = unfenced.match(
       /(?:^|\r?\n)\s*(?:[-*]\s*)?(?:\*\*)?(?:Reviewed\s+File\s+Count|reviewedFileCount)(?:\*\*)?\s*:\s*(?:\*\*)?(\d+)(?:\*\*)?/i
     );
     if (reviewedMatch?.[1]) {
       reviewedFileCount = Number.parseInt(reviewedMatch[1], 10);
     }
-    const totalMatch = markdown.match(
+    const totalMatch = unfenced.match(
       /(?:^|\r?\n)\s*(?:[-*]\s*)?(?:\*\*)?(?:Total\s+File\s+Count|Total\s+Files|totalFileCount)(?:\*\*)?\s*:\s*(?:\*\*)?(\d+)(?:\*\*)?/i
     );
     if (totalMatch?.[1]) {
@@ -625,7 +652,7 @@ export function parseReviewMetadata(markdown: string): ParsedReviewMetadata {
     }
   }
 
-  const hasTruncatedMarker = /\[DIFF TRUNCATED\b/i.test(markdown);
+  const hasTruncatedMarker = /\[DIFF TRUNCATED\b/i.test(unfenced);
   const truncated = explicitTruncated === true || hasTruncatedMarker;
 
   let reviewComplete: boolean;
