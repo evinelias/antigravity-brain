@@ -4,6 +4,7 @@ import path from "node:path";
 import {
   buildApplyStructuredContent,
   createSseDeltaParser,
+  deduplicateAndBudgetContextFiles,
   getRemainingRepairBudgetMs,
   isRepairTimeBudgetExceeded,
   parseSseStream,
@@ -226,5 +227,26 @@ describe("Phase 44: async verifyCmd & cumulative repair time budget", () => {
     expect(sc.shouldStop).toBe(true);
     expect(sc.stopReason).toBe("repair_time_budget_exhausted");
     expect(sc.repairAttempts).toBe(3);
+  });
+
+  test("Phase 48: deduplicateAndBudgetContextFiles strips targetFiles duplicates and enforces budget", async () => {
+    const ws = makeTempDir("ctx-budget");
+    fs.writeFileSync(path.join(ws, "target.ts"), "export const t = 1;\n", "utf8");
+    fs.writeFileSync(path.join(ws, "small.ts"), "export const s = 2;\n", "utf8");
+    fs.writeFileSync(path.join(ws, "large.ts"), "export const l = '" + "x".repeat(500) + "';\n", "utf8");
+
+    const res = await deduplicateAndBudgetContextFiles({
+      targetRoot: ws,
+      targetFiles: ["target.ts"],
+      contextFiles: ["./target.ts", "small.ts", "./small.ts", "large.ts"],
+      maxContextChars: 220,
+    });
+
+    expect(res.dedupedContextFiles).toEqual(["small.ts", "large.ts"]);
+    expect(res.sections.length).toBe(2);
+    expect(res.sections[0]).toContain("export const s = 2;");
+    expect(res.sections[1]).toContain("[context truncated: budget exceeded");
+    expect(res.omittedPaths).toEqual(["large.ts"]);
+    expect(res.totalChars).toBeLessThanOrEqual(220);
   });
 });

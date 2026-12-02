@@ -864,6 +864,73 @@ export async function runVerifyCommandAsync(
   });
 }
 
+export const DEFAULT_CONTEXT_FILE_BUDGET_CHARS = 70_000;
+export const DEFAULT_MEMORY_BUDGET_CHARS = 10_000;
+
+function normalizeDedupPath(targetRoot: string, rel: string): string {
+  const resolved = path.resolve(targetRoot, rel);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+export async function deduplicateAndBudgetContextFiles(opts: {
+  targetRoot: string;
+  targetFiles?: string[];
+  contextFiles?: string[];
+  maxContextChars?: number;
+  readFileFn?: (absPath: string) => Promise<string>;
+}): Promise<{
+  dedupedContextFiles: string[];
+  sections: string[];
+  omittedPaths: string[];
+  totalChars: number;
+}> {
+  const maxChars = Math.max(200, Math.floor(opts.maxContextChars ?? DEFAULT_CONTEXT_FILE_BUDGET_CHARS));
+  const readFn = opts.readFileFn ?? ((absPath: string) => readFile(absPath, "utf8"));
+
+  const targetKeys = new Set<string>(
+    (opts.targetFiles ?? []).map((t) => normalizeDedupPath(opts.targetRoot, t))
+  );
+  const seenContext = new Set<string>();
+  const dedupedContextFiles: string[] = [];
+
+  for (const rel of opts.contextFiles ?? []) {
+    const key = normalizeDedupPath(opts.targetRoot, rel);
+    if (targetKeys.has(key) || seenContext.has(key)) {
+      continue;
+    }
+    seenContext.add(key);
+    dedupedContextFiles.push(rel);
+  }
+
+  const sections: string[] = [];
+  const omittedPaths: string[] = [];
+  let usedChars = 0;
+
+  for (const rel of dedupedContextFiles) {
+    const safePath = resolveSafeWorkspaceReadPath(opts.targetRoot, rel);
+    const content = await readFn(safePath);
+    const remaining = maxChars - usedChars;
+    if (remaining <= 80) {
+      omittedPaths.push(rel);
+      sections.push(`## CONTEXT FILE: ${rel}\n[context omitted: budget exceeded]`);
+      continue;
+    }
+    if (content.length <= remaining) {
+      usedChars += content.length;
+      sections.push(`## CONTEXT FILE: ${rel}\n${content}`);
+    } else {
+      const marker = `\n\n[context truncated: budget exceeded (${content.length} chars > ${remaining} remaining)]`;
+      const keep = Math.max(0, remaining - marker.length);
+      const bounded = keep > 0 ? `${content.slice(0, keep)}${marker}` : `[context omitted: budget exceeded]`;
+      usedChars += bounded.length;
+      omittedPaths.push(rel);
+      sections.push(`## CONTEXT FILE: ${rel}\n${bounded}`);
+    }
+  }
+
+  return { dedupedContextFiles, sections, omittedPaths, totalChars: usedChars };
+}
+
 export function buildApplyStructuredContent(opts: {
   parsedStatus: string;
   shouldStop: boolean;
@@ -1715,7 +1782,11 @@ server.registerTool(
 
     let memorySnippet = "";
     try {
-      memorySnippet = (await readFile(resolveSafeOrchestratorPath(targetRoot, ".orchestrator/MEMORY.md"), "utf8")).trim();
+      const rawMem = (await readFile(resolveSafeOrchestratorPath(targetRoot, ".orchestrator/MEMORY.md"), "utf8")).trim();
+      memorySnippet =
+        rawMem.length > DEFAULT_MEMORY_BUDGET_CHARS
+          ? `${rawMem.slice(0, DEFAULT_MEMORY_BUDGET_CHARS)}\n\n[MEMORY.md truncated at ${DEFAULT_MEMORY_BUDGET_CHARS} chars]`
+          : rawMem;
     } catch {}
 
     const contextSections: string[] = [];
@@ -1724,16 +1795,17 @@ server.registerTool(
       contextSections.push("## ALLOWED TARGET FILES\n" + targetFiles.join("\n"));
     }
     if (contextFiles && contextFiles.length > 0) {
-      for (const rel of contextFiles) {
-        try {
-          const safePath = resolveSafeWorkspaceReadPath(targetRoot, rel);
-          const content = await readFile(safePath, "utf8");
-          contextSections.push(`## CONTEXT FILE: ${rel}\n${content}`);
-        } catch (err) {
-          return errorResult(
-            `Invalid contextFile '${rel}': ${err instanceof Error ? err.message : String(err)}`
-          );
-        }
+      try {
+        const budgeted = await deduplicateAndBudgetContextFiles({
+          targetRoot,
+          targetFiles,
+          contextFiles,
+        });
+        contextSections.push(...budgeted.sections);
+      } catch (err) {
+        return errorResult(
+          `Invalid contextFile: ${err instanceof Error ? err.message : String(err)}`
+        );
       }
     }
     contextSections.push("## INSTRUCTION\n" + instruction.trim());

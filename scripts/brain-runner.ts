@@ -214,9 +214,24 @@ export function acquireRunnerLock(
 
   if (claimedLive || (!sameInspectedLock && existing !== null)) {
     try {
-      fs.renameSync(claimPath, lockPath);
+      const claimedRaw = fs.readFileSync(claimPath, "utf8");
+      const restoreFd = fs.openSync(
+        lockPath,
+        fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY,
+        0o600
+      );
+      try {
+        fs.writeFileSync(restoreFd, claimedRaw, "utf8");
+      } finally {
+        fs.closeSync(restoreFd);
+      }
     } catch {
-      // Best-effort restore
+      // Another contender already created lockPath or claimPath disappeared; never clobber
+    }
+    try {
+      fs.unlinkSync(claimPath);
+    } catch {
+      // Ignore cleanup error
     }
     throw new Error(
       `Lock changed during stale-lock reclamation (claimed PID ${claimed?.pid ?? "unknown"}); failing closed`

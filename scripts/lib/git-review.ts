@@ -90,6 +90,19 @@ export interface UnanimousDoneGateResult {
 
 const SAFE_GIT_REF_RE = /^[A-Za-z0-9._/~^-]+$/;
 
+const LOCKFILE_BASENAMES = new Set([
+  "bun.lock",
+  "bun.lockb",
+  "package-lock.json",
+  "yarn.lock",
+  "pnpm-lock.yaml",
+]);
+
+function isLockfilePath(filePath: string): boolean {
+  const base = filePath.replace(/\\/g, "/").split("/").pop()?.toLowerCase() ?? "";
+  return LOCKFILE_BASENAMES.has(base);
+}
+
 const LOCKFILE_PATHSPEC_EXCLUDES = [
   ":(exclude)bun.lock",
   ":(exclude)bun.lockb",
@@ -257,7 +270,7 @@ export function collectCommitReviewBatches(
     sha,
     "--",
     ".",
-    ...(excludeLockfiles ? LOCKFILE_PATHSPEC_EXCLUDES : []),
+    ...(excludeLockfiles ? [":(exclude)*.min.js", ":(exclude)*.min.css"] : []),
   ];
   const filesRes = runGit(workspaceRoot, listArgs);
   if (!filesRes.ok) {
@@ -283,21 +296,45 @@ export function collectCommitReviewBatches(
   };
 
   for (const file of files) {
-    const fileDiffRes = runGit(workspaceRoot, ["show", "--format=", "--unified=3", sha, "--", `:(literal)${file}`]);
-    if (!fileDiffRes.ok) {
-      throw new Error(`Failed to extract diff for '${file}' in ${shortSha}: ${fileDiffRes.stderr}`);
-    }
-    const fileDiff = fileDiffRes.stdout;
+    let fileDiff: string;
+    if (excludeLockfiles && isLockfilePath(file)) {
+      const statRes = runGit(workspaceRoot, ["show", "--stat", "--format=", sha, "--", `:(literal)${file}`]);
+      const rawDiffRes = runGit(workspaceRoot, [
+        "show",
+        "--format=",
+        "--unified=0",
+        sha,
+        "--",
+        `:(literal)${file}`,
+      ]);
+      if (!rawDiffRes.ok) {
+        throw new Error(`Failed to extract lockfile summary for '${file}' in ${shortSha}: ${rawDiffRes.stderr}`);
+      }
+      const lockMax = Math.min(2500, Math.floor(maxDiffChars * 0.4));
+      const statLine = statRes.ok ? statRes.stdout.trim() : file;
+      const body = rawDiffRes.stdout;
+      const preview =
+        body.length > lockMax
+          ? `${body.slice(0, lockMax)}\n[LOCKFILE PREVIEW TRUNCATED: omitted ${body.length - lockMax} chars]`
+          : body;
+      fileDiff = `[LOCKFILE DEPENDENCY SUMMARY: ${file}]\n${statLine}\n${preview}`;
+    } else {
+      const fileDiffRes = runGit(workspaceRoot, ["show", "--format=", "--unified=3", sha, "--", `:(literal)${file}`]);
+      if (!fileDiffRes.ok) {
+        throw new Error(`Failed to extract diff for '${file}' in ${shortSha}: ${fileDiffRes.stderr}`);
+      }
+      fileDiff = fileDiffRes.stdout;
 
-    if (fileDiff.length > maxDiffChars) {
-      flushCurrent();
-      oversizedFiles.push(file);
-      const marker = `\n\n[DIFF TRUNCATED: file '${file}' exceeded maxDiffChars (${maxDiffChars})]`;
-      const keepChars = Math.max(0, maxDiffChars - marker.length);
-      const boundedDiff =
-        keepChars > 0 ? `${fileDiff.slice(0, keepChars)}${marker}` : marker.slice(0, maxDiffChars);
-      rawBatches.push({ files: [file], diff: boundedDiff });
-      continue;
+      if (fileDiff.length > maxDiffChars) {
+        flushCurrent();
+        oversizedFiles.push(file);
+        const marker = `\n\n[DIFF TRUNCATED: file '${file}' exceeded maxDiffChars (${maxDiffChars})]`;
+        const keepChars = Math.max(0, maxDiffChars - marker.length);
+        const boundedDiff =
+          keepChars > 0 ? `${fileDiff.slice(0, keepChars)}${marker}` : marker.slice(0, maxDiffChars);
+        rawBatches.push({ files: [file], diff: boundedDiff });
+        continue;
+      }
     }
 
     const separator = currentDiff.length > 0 ? "\n" : "";

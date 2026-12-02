@@ -761,4 +761,32 @@ describe("Phase 43: review.reviewerModel resolution & headless ensureHeadReviewB
     expect(states.some((s) => s.phase === "review-blocked" && s.status === "running")).toBe(true);
     expect(states[states.length - 1]).toEqual({ status: "done", phase: "halted" });
   });
+
+  test("Phase 48: collectCommitReviewBatches includes bounded lockfile dependency summary alongside source diff", () => {
+    const repoDir = fs.mkdtempSync(path.join(process.cwd(), ".tmp-phase48-lockfile-"));
+    tempDirs.push(repoDir);
+    const run = (args: string[]) =>
+      spawnSync("git", args, { cwd: repoDir, shell: false, encoding: "utf8" });
+
+    expect(run(["init"]).status).toBe(0);
+    run(["config", "user.email", "test@example.com"]);
+    run(["config", "user.name", "Test User"]);
+
+    fs.writeFileSync(path.join(repoDir, "index.ts"), "export const v = 1;\n", "utf8");
+    fs.writeFileSync(
+      path.join(repoDir, "bun.lock"),
+      Array.from({ length: 120 }, (_, i) => `pkg-${i}: "1.0.${i}"`).join("\n") + "\n",
+      "utf8"
+    );
+    expect(run(["add", "index.ts", "bun.lock"]).status).toBe(0);
+    expect(run(["commit", "-m", "chore: update deps and index"]).status).toBe(0);
+
+    const batches = collectCommitReviewBatches(repoDir, "HEAD", { maxDiffChars: 6000 });
+    expect(batches.totalFileCount).toBe(2);
+    expect(batches.files.sort()).toEqual(["bun.lock", "index.ts"]);
+    expect(batches.truncated).toBe(false);
+    const combinedDiff = batches.batches.map((b) => b.diff).join("\n");
+    expect(combinedDiff).toContain("[LOCKFILE DEPENDENCY SUMMARY: bun.lock]");
+    expect(combinedDiff).toContain("export const v = 1;");
+  });
 });

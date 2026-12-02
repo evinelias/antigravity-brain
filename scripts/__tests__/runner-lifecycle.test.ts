@@ -271,4 +271,68 @@ describe("Phase 45: runner lifecycle, locking, resume, and exit codes", () => {
     expect(preserved.runId).toBe("live-4444");
     releaseRunnerLock(lockPath, "live-4444");
   });
+
+  test("Phase 48 P1 fix: acquireRunnerLock does not clobber lockPath created by another contender before restore", () => {
+    const ws = makeTempDir("runner-lock-noclobber");
+    const lockPath = path.join(ws, ".orchestrator", "runner.lock");
+
+    // Seed initial stale lock (PID 1111)
+    acquireRunnerLock(lockPath, {
+      pid: 1111,
+      runId: "stale-1",
+      workspace: ws,
+      startedAt: new Date().toISOString(),
+    });
+
+    // Simulate race: isPidAlive(1111) returns false, renameSync moves stale lock to claimPath,
+    // AND before restore runs, contender PID 5555 creates a brand new lockPath!
+    // We simulate this by swapping lockPath during isPidAlive(1111) -> false (causing claimedLive=true for 5555),
+    // AND ALSO creating a new lockPath on disk via a spy or checking fs.renameSync? Even simpler:
+    // Make isPidAlive return true on the second check (after renameSync), while having another process already
+    // recreate lockPath? We can hook fs.readFileSync once or simulate with a helper!
+    const origReadFileSync = fs.readFileSync;
+    let triggered = false;
+    (fs as unknown as { readFileSync: typeof fs.readFileSync }).readFileSync = ((p: fs.PathOrFileDescriptor, opts?: unknown) => {
+      const res = origReadFileSync(p, opts as BufferEncoding);
+      if (!triggered && typeof p === "string" && p.includes(".stale.")) {
+        triggered = true;
+        // Another contender creates lockPath right after renameSync moved it to .stale.*!
+        fs.writeFileSync(
+          lockPath,
+          JSON.stringify({
+            pid: 5555,
+            runId: "contender-5555",
+            workspace: ws,
+            startedAt: new Date().toISOString(),
+          }),
+          "utf8"
+        );
+      }
+      return res;
+    }) as typeof fs.readFileSync;
+
+    try {
+      let checkIdx = 0;
+      expect(() =>
+        acquireRunnerLock(
+          lockPath,
+          { pid: 2222, runId: "racer-2", workspace: ws, startedAt: new Date().toISOString() },
+          {
+            isPidAlive: () => {
+              checkIdx += 1;
+              return checkIdx > 1; // 1st check stale(false), 2nd check on claimed(true) triggers restore
+            },
+          }
+        )
+      ).toThrow(/failing closed/i);
+    } finally {
+      (fs as unknown as { readFileSync: typeof fs.readFileSync }).readFileSync = origReadFileSync;
+    }
+
+    // Contender 5555's lock must NOT be overwritten by restore!
+    const winner = JSON.parse(fs.readFileSync(lockPath, "utf8")) as { pid: number; runId: string };
+    expect(winner.pid).toBe(5555);
+    expect(winner.runId).toBe("contender-5555");
+    releaseRunnerLock(lockPath, "contender-5555");
+  });
 });
