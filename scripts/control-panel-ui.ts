@@ -9,15 +9,23 @@ import {
 } from "./ui/sections.ts";
 import { renderUiStyles } from "./ui/styles.ts";
 
+export interface ProviderCardVisualState {
+  badgeKind: "muted" | "err" | "warn" | "ok";
+  badgeText: string;
+  muted: boolean;
+}
+
 export function computeProviderCardState(opts: {
   enabled: boolean;
   online: boolean;
   authed: boolean;
-}): { badgeKind: "muted" | "err" | "warn" | "ok"; badgeText: string; muted: boolean } {
+  onlineLabel?: string;
+  unauthLabel?: string;
+}): ProviderCardVisualState {
   if (!opts.enabled) return { badgeKind: "muted", badgeText: "Disabled by mode", muted: true };
   if (!opts.online) return { badgeKind: "err", badgeText: "Offline", muted: false };
-  if (!opts.authed) return { badgeKind: "warn", badgeText: "Auth Needed", muted: false };
-  return { badgeKind: "ok", badgeText: "Online", muted: false };
+  if (!opts.authed) return { badgeKind: "warn", badgeText: opts.unauthLabel ?? "Auth Needed", muted: false };
+  return { badgeKind: "ok", badgeText: opts.onlineLabel ?? "Online", muted: false };
 }
 
 export function renderControlPanelHtml(): string {

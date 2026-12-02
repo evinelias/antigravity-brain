@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { extractProviderQuotas } from "../control-panel.ts";
-import { renderControlPanelHtml } from "../control-panel-ui.ts";
+import { computeProviderCardState, renderControlPanelHtml, type ProviderCardVisualState } from "../control-panel-ui.ts";
 
 describe("Phase 35: extractProviderQuotas", () => {
   test("normalizes Gemini Web and Codex/ChatGPT quotas cleanly", () => {
@@ -96,5 +96,19 @@ describe("Phase 35: modular sidebar UI & accessibility", () => {
     for (const m of scriptMatches) {
       expect(() => new Function(m[1])).not.toThrow();
     }
+  });
+
+  test("computeProviderCardState preserves ProviderCardVisualState and custom labels", () => {
+    const disabled: ProviderCardVisualState = computeProviderCardState({ enabled: false, online: true, authed: true });
+    expect(disabled).toEqual({ badgeKind: "muted", badgeText: "Disabled by mode", muted: true });
+
+    const offline = computeProviderCardState({ enabled: true, online: false, authed: true });
+    expect(offline).toEqual({ badgeKind: "err", badgeText: "Offline", muted: false });
+
+    const unauth = computeProviderCardState({ enabled: true, online: true, authed: false, unauthLabel: "Needs Login" });
+    expect(unauth).toEqual({ badgeKind: "warn", badgeText: "Needs Login", muted: false });
+
+    const online = computeProviderCardState({ enabled: true, online: true, authed: true, onlineLabel: "Connected" });
+    expect(online).toEqual({ badgeKind: "ok", badgeText: "Connected", muted: false });
   });
 });
