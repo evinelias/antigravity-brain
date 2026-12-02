@@ -4,6 +4,7 @@ import path from "node:path";
 export type ProviderMode = "dual" | "web-only" | "aistudio-only";
 export type ProviderTargetId = "gemini-web" | "aistudio";
 export type LimitValue = number | "unlimited";
+export type ToolCallingMode = "legacy" | "auto" | "native";
 
 export interface BrainSettings {
   providerMode: ProviderMode;
@@ -22,6 +23,8 @@ export interface BrainSettings {
   };
   workflow: {
     autoPushOnPhaseComplete: boolean;
+    toolCallingMode: ToolCallingMode;
+    maxToolSteps: number;
   };
   security: {
     allowedWorkspaces: string[];
@@ -49,6 +52,8 @@ export const DEFAULT_BRAIN_SETTINGS: BrainSettings = {
   },
   workflow: {
     autoPushOnPhaseComplete: true,
+    toolCallingMode: "legacy",
+    maxToolSteps: 8,
   },
   security: {
     allowedWorkspaces: [],
@@ -170,6 +175,18 @@ export function normalizeBrainSettings(input: unknown): BrainSettings {
         typeof rawWorkflow.autoPushOnPhaseComplete === "boolean"
           ? rawWorkflow.autoPushOnPhaseComplete
           : DEFAULT_BRAIN_SETTINGS.workflow.autoPushOnPhaseComplete,
+      toolCallingMode:
+        rawWorkflow.toolCallingMode === "auto" ||
+        rawWorkflow.toolCallingMode === "native" ||
+        rawWorkflow.toolCallingMode === "legacy"
+          ? rawWorkflow.toolCallingMode
+          : DEFAULT_BRAIN_SETTINGS.workflow.toolCallingMode,
+      maxToolSteps: clampInt(
+        rawWorkflow.maxToolSteps,
+        1,
+        25,
+        DEFAULT_BRAIN_SETTINGS.workflow.maxToolSteps
+      ),
     },
     security: {
       allowedWorkspaces,

@@ -6,6 +6,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import { loadBrainSettings } from "./lib/settings.ts";
+import { runToolCallingLoop } from "./lib/tool-executor.ts";
 
 const DEFAULT_BASE_URL = "http://127.0.0.1:20128/v1";
 const DEFAULT_MODEL = "brain-combo";
@@ -886,12 +887,22 @@ interface McpExtraContext {
   }) => Promise<void>;
 }
 
+export interface SseToolCall {
+  id: string;
+  type: "function";
+  function: {
+    name: string;
+    arguments: string;
+  };
+}
+
 export interface SseParseResult {
   text: string;
   model: string;
   done: boolean;
   malformedFrames: number;
   hasToolCalls: boolean;
+  toolCalls: SseToolCall[];
 }
 
 export function createSseDeltaParser(
@@ -905,6 +916,25 @@ export function createSseDeltaParser(
   let done = false;
   let malformedFrames = 0;
   let hasToolCalls = false;
+  const toolCallMap = new Map<number, { id: string; name: string; arguments: string }>();
+
+  const accumulateToolCalls = (rawCalls: unknown[] | undefined) => {
+    if (!Array.isArray(rawCalls) || rawCalls.length === 0) return;
+    hasToolCalls = true;
+    for (let i = 0; i < rawCalls.length; i++) {
+      const frag = rawCalls[i] as {
+        index?: number;
+        id?: string;
+        function?: { name?: string; arguments?: string };
+      };
+      const idx = typeof frag?.index === "number" ? frag.index : i;
+      const entry = toolCallMap.get(idx) ?? { id: "", name: "", arguments: "" };
+      if (typeof frag?.id === "string" && frag.id.length > 0) entry.id = frag.id;
+      if (typeof frag?.function?.name === "string") entry.name += frag.function.name;
+      if (typeof frag?.function?.arguments === "string") entry.arguments += frag.function.arguments;
+      toolCallMap.set(idx, entry);
+    }
+  };
 
   const processLine = (line: string) => {
     if (done) return;
@@ -930,10 +960,8 @@ export function createSseDeltaParser(
       }
       const deltaObj = chunk.choices?.[0]?.delta;
       const msgObj = chunk.choices?.[0]?.message;
-      if ((Array.isArray(deltaObj?.tool_calls) && deltaObj.tool_calls.length > 0) ||
-          (Array.isArray(msgObj?.tool_calls) && msgObj.tool_calls.length > 0)) {
-        hasToolCalls = true;
-      }
+      accumulateToolCalls(deltaObj?.tool_calls);
+      accumulateToolCalls(msgObj?.tool_calls);
       const delta = deltaObj?.content ?? msgObj?.content ?? "";
       if (delta) {
         fullText += delta;
@@ -965,12 +993,23 @@ export function createSseDeltaParser(
         }
         buffer = "";
       }
+      const toolCalls: SseToolCall[] = Array.from(toolCallMap.entries())
+        .sort((a, b) => a[0] - b[0])
+        .map(([idx, entry]) => ({
+          id: entry.id || `call_${idx}`,
+          type: "function",
+          function: {
+            name: entry.name,
+            arguments: entry.arguments,
+          },
+        }));
       return {
         text: fullText.trim(),
         model: routedModel,
         done,
         malformedFrames,
-        hasToolCalls,
+        hasToolCalls: hasToolCalls || toolCalls.length > 0,
+        toolCalls,
       };
     },
     getCharCount(): number {
@@ -1006,11 +1045,13 @@ async function streamOmniRouteCompletion(opts: {
   baseUrl: string;
   apiKey: string;
   model: string;
-  messages: Array<{ role: string; content: string }>;
+  messages: Array<Record<string, unknown>>;
+  tools?: unknown[];
+  toolChoice?: string;
   timeoutMs: number;
   heartbeatMs?: number;
   extra?: McpExtraContext;
-}): Promise<{ text: string; model: string; elapsedMs: number }> {
+}): Promise<{ text: string; model: string; elapsedMs: number; toolCalls: SseToolCall[] }> {
   const completionsUrl = `${opts.baseUrl}/chat/completions`;
   const startedAt = Date.now();
   let charsReceived = 0;
@@ -1054,6 +1095,9 @@ async function streamOmniRouteCompletion(opts: {
         reasoning_effort: "high",
         stream: true,
         messages: opts.messages,
+        ...(Array.isArray(opts.tools) && opts.tools.length > 0
+          ? { tools: opts.tools, tool_choice: opts.toolChoice ?? "auto" }
+          : {}),
       }),
       signal: controller.signal,
     });
@@ -1079,15 +1123,18 @@ async function streamOmniRouteCompletion(opts: {
     if (!contentType.includes("text/event-stream") || !response.body) {
       const payload = (await response.json()) as {
         model?: string;
-        choices?: Array<{ message?: { content?: string } }>;
+        choices?: Array<{ message?: { content?: string; tool_calls?: SseToolCall[] } }>;
       };
       const text = payload.choices?.[0]?.message?.content?.trim() || "";
-      if (!text) {
+      const toolCalls = Array.isArray(payload.choices?.[0]?.message?.tool_calls)
+        ? payload.choices![0].message!.tool_calls!
+        : [];
+      if (!text && toolCalls.length === 0) {
         throw new Error(`OmniRoute returned an empty non-streaming response from ${opts.model}.`);
       }
       const routedModel =
         typeof payload.model === "string" && payload.model.trim().length > 0 ? payload.model.trim() : opts.model;
-      return { text, model: routedModel, elapsedMs: Date.now() - startedAt };
+      return { text, model: routedModel, elapsedMs: Date.now() - startedAt, toolCalls };
     }
 
     const reader = response.body.getReader();
@@ -1112,6 +1159,7 @@ async function streamOmniRouteCompletion(opts: {
       text: parsed.text,
       model: parsed.model,
       elapsedMs: Date.now() - startedAt,
+      toolCalls: parsed.toolCalls,
     };
   } finally {
     clearTimeout(timeoutTimer);
@@ -1386,9 +1434,13 @@ server.registerTool(
         .describe("Auto-repair attempts if verifyCmd fails (integer >= 0 or 'unlimited'; defaults to brain-settings.json)."),
       turn: z.number().int().min(1).optional().describe("Optional 1-based autonomous loop turn index."),
       maxTurns: z.number().int().min(1).optional().describe("Optional max autonomous turns (unlimited if omitted)."),
+      protocol: z
+        .enum(["legacy", "auto", "native"])
+        .optional()
+        .describe("Execution protocol ('legacy', 'auto', or 'native'; defaults to brain-settings.json)."),
     },
   },
-  async ({ instruction, workspaceRoot, targetFiles, contextFiles, dryRun, model, verifyCmd, maxRepairAttempts, turn, maxTurns }, extra) => {
+  async ({ instruction, workspaceRoot, targetFiles, contextFiles, dryRun, model, verifyCmd, maxRepairAttempts, turn, maxTurns, protocol }, extra) => {
     const { baseUrl, rawKey, apiKeyConfigured, defaultModel } = getConfig();
     if (!apiKeyConfigured) {
       return errorResult(
@@ -1433,8 +1485,109 @@ server.registerTool(
 
     const targetModel = model?.trim() || defaultModel;
     const brainSettings = loadBrainSettings(BRAIN_HOME);
+    const effectiveProtocol = protocol ?? brainSettings.workflow.toolCallingMode;
     const timeoutMs =
       Number(process.env.OMNIROUTE_APPLY_TIMEOUT_MS) || brainSettings.execution.requestTimeoutSec * 1000;
+
+    if (effectiveProtocol !== "legacy") {
+      const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+      const toolSystemPrompt = [
+        "You are Brain Code (Antigravity Brain 2.0), an autonomous coding agent.",
+        "Use read_file to inspect files, apply_patch to edit files, and run_verify to test changes.",
+        verifyCmd ? `When ready, verify with run_verify using command: ${verifyCmd}` : "",
+        "Finish with a concise summary and trailing line: ORCHESTRATOR_STATUS: CONTINUE | DONE | NEED_HUMAN",
+      ]
+        .filter(Boolean)
+        .join("\n");
+
+      const loopRes = await runToolCallingLoop({
+        mode: effectiveProtocol,
+        maxToolSteps: brainSettings.workflow.maxToolSteps,
+        systemPrompt: toolSystemPrompt,
+        userPrompt: contextSections.join("\n\n---\n\n"),
+        workspaceRoot: targetRoot,
+        allowlist: targetFiles,
+        dryRun: Boolean(dryRun),
+        stamp,
+        turn,
+        maxTurns,
+        defaultModel: targetModel,
+        deps: {
+          resolveSafeWorkspaceReadPath,
+          resolveSafeTargetPath,
+          stageAndCommitChanges,
+          parseVerifyCommandArgv,
+          parseFileBlocks,
+          parsePatchBlocks,
+          parseOrchestratorStatus,
+          evaluateStopGuardrail,
+        },
+        complete: async ({ messages, tools, toolChoice }) => {
+          return streamOmniRouteCompletion({
+            baseUrl,
+            apiKey: rawKey,
+            model: targetModel,
+            messages,
+            tools,
+            toolChoice,
+            timeoutMs,
+            heartbeatMs: brainSettings.execution.mcpProgressHeartbeatMs,
+            extra: extra as McpExtraContext,
+          });
+        },
+      });
+
+      const archiveFileName = `${stamp}-apply-v2.md`;
+      const archiveAbs = path.join(historyDir, archiveFileName);
+      const archiveRel = normalizeRelPosix(path.relative(targetRoot, archiveAbs));
+      await writeFile(archiveAbs, (loopRes.finalText || loopRes.stopReason) + "\n", "utf8");
+
+      const manifestLines = [
+        `Model: ${loopRes.routedModel}`,
+        `Protocol: ${effectiveProtocol}`,
+        `ToolSteps: ${loopRes.toolSteps}`,
+        `ElapsedMs: ${loopRes.elapsedMs}`,
+        `DryRun: ${Boolean(dryRun)}`,
+        `Status: ${loopRes.parsedStatus}`,
+        `ShouldStop: ${loopRes.shouldStop}`,
+        `StopReason: ${loopRes.stopReason}`,
+        `ArchivePath: ${archiveRel}`,
+        `AppliedCount: ${loopRes.applied.length}`,
+        `VerifyStatus: ${loopRes.verifyStatus}`,
+      ];
+      if (loopRes.applied.length > 0) {
+        manifestLines.push("Files:");
+        for (const f of loopRes.applied) {
+          manifestLines.push(
+            `- ${f.path} (${f.action}, ${f.lines} lines, ${f.bytes} bytes${f.backupPath ? `, backup: ${f.backupPath}` : ""})`
+          );
+        }
+      }
+      if (loopRes.rejectedPaths.length > 0) {
+        manifestLines.push("RejectedPaths:");
+        for (const r of loopRes.rejectedPaths) {
+          manifestLines.push(`- ${r.path}: ${r.reason}`);
+        }
+      }
+      return {
+        content: [{ type: "text" as const, text: manifestLines.join("\n") }],
+        structuredContent: {
+          parsedStatus: loopRes.parsedStatus,
+          shouldStop: loopRes.shouldStop,
+          stopReason: loopRes.stopReason,
+          appliedCount: loopRes.applied.length,
+          appliedFiles: loopRes.applied.map((f) => f.path),
+          rejectedCount: loopRes.rejectedPaths.length,
+          rejectedPaths: loopRes.rejectedPaths.map((r) => `${r.path}: ${r.reason}`),
+          verifyStatus: loopRes.verifyStatus,
+          verifyPassed: loopRes.verifyStatus === "PASS",
+          repairAttempts: 0,
+          protocolMode: effectiveProtocol,
+          toolSteps: loopRes.toolSteps,
+        },
+      };
+    }
+
     let rawResponse = "";
     let routedModel = targetModel;
     let elapsedMs = 0;
