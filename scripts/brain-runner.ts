@@ -419,6 +419,119 @@ function checkRunnerReviewGate(workspace: string, requireReview: boolean) {
   });
 }
 
+export interface HeadReviewGateOutcome {
+  allowed: boolean;
+  reason: string | null;
+  invokedReview: boolean;
+  reviewBlockedByFindings: boolean;
+}
+
+export async function ensureHeadReviewBeforeDone(
+  workspace: string,
+  client: McpClientLike,
+  schemaMap: Map<string, unknown>,
+  opts: { requireReview: boolean; log?: (msg: string) => void }
+): Promise<HeadReviewGateOutcome> {
+  if (!opts.requireReview) {
+    return { allowed: true, reason: null, invokedReview: false, reviewBlockedByFindings: false };
+  }
+
+  const initialGate = checkRunnerReviewGate(workspace, true);
+  if (initialGate.effectiveStatus === "DONE") {
+    return { allowed: true, reason: null, invokedReview: false, reviewBlockedByFindings: false };
+  }
+
+  const treeStatus = getGitWorkingTreeStatus(workspace);
+  if (!treeStatus.clean) {
+    return {
+      allowed: false,
+      reason: initialGate.reason ?? "Git working tree is not clean.",
+      invokedReview: false,
+      reviewBlockedByFindings: false,
+    };
+  }
+
+  const reviewPath = path.join(workspace, ".orchestrator", "REVIEW.md");
+  const existingText = fs.existsSync(reviewPath) ? fs.readFileSync(reviewPath, "utf8") : "";
+  const existingMeta = existingText ? parseReviewMetadata(existingText) : null;
+  let headSha = "";
+  try {
+    const rev = spawnSync("git", ["rev-parse", "--verify", "HEAD^{commit}"], {
+      cwd: workspace,
+      shell: false,
+      encoding: "utf8",
+      timeout: 5000,
+    });
+    if (rev.status === 0 && rev.stdout?.trim()) {
+      headSha = rev.stdout.trim();
+    }
+  } catch {
+    // Non-git workspace
+  }
+
+  const hasValidCurrentReview =
+    Boolean(headSha) &&
+    Boolean(existingMeta?.reviewComplete) &&
+    existingMeta?.truncated !== true &&
+    Boolean(existingMeta?.commitSha) &&
+    (existingMeta!.commitSha === headSha.toLowerCase() ||
+      headSha.toLowerCase().startsWith(existingMeta!.commitSha!) ||
+      existingMeta!.commitSha!.startsWith(headSha.toLowerCase()));
+
+  if (hasValidCurrentReview) {
+    const reason = initialGate.reason ?? "Post-commit review blocked DONE.";
+    return {
+      allowed: false,
+      reason,
+      invokedReview: false,
+      reviewBlockedByFindings: /verdict|findings/i.test(reason),
+    };
+  }
+
+  opts.log?.("Invoking review_commit for HEAD before finalizing DONE...");
+  try {
+    const reviewArgs = pickArgs(schemaMap.get("review_commit"), {
+      workspaceRoot: workspace,
+      workspace,
+      commitRef: "HEAD",
+    });
+    const revRes = (await client.callTool(
+      { name: "review_commit", arguments: reviewArgs },
+      undefined,
+      { timeout: CALL_TIMEOUT_MS, resetTimeoutOnProgress: true }
+    )) as { isError?: boolean; content?: Array<{ text?: string }> };
+    if (revRes?.isError) {
+      const errText = revRes.content?.map((c) => c.text ?? "").join("\n").trim() || "review_commit failed";
+      return {
+        allowed: false,
+        reason: errText,
+        invokedReview: true,
+        reviewBlockedByFindings: false,
+      };
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      allowed: false,
+      reason: `review_commit error: ${msg}`,
+      invokedReview: true,
+      reviewBlockedByFindings: false,
+    };
+  }
+
+  const finalGate = checkRunnerReviewGate(workspace, true);
+  if (finalGate.effectiveStatus === "DONE") {
+    return { allowed: true, reason: null, invokedReview: true, reviewBlockedByFindings: false };
+  }
+  const finalReason = finalGate.reason ?? "Post-commit review blocked DONE.";
+  return {
+    allowed: false,
+    reason: finalReason,
+    invokedReview: true,
+    reviewBlockedByFindings: /verdict|findings/i.test(finalReason),
+  };
+}
+
 export async function runHeadlessLoop(
   cfg: RunnerConfig,
   client: McpClientLike,
@@ -476,6 +589,33 @@ export async function runHeadlessLoop(
     persistFn({ lastOrchestratorStatus: parsed.status, stopReason: parsed.stopReason });
 
     if (parsed.shouldStop) {
+      if (parsed.status === "DONE") {
+        const reviewCheck = await ensureHeadReviewBeforeDone(cfg.workspace, client, schemaMap, {
+          requireReview,
+          log: logFn,
+        });
+        if (!reviewCheck.allowed) {
+          logFn(`Turn ${turn} [think] DONE blocked by review gate: ${reviewCheck.reason}`);
+          writeRunnerHandout({
+            workspace: cfg.workspace,
+            turn,
+            goal: cfg.goal,
+            appliedFiles: [],
+            rejectedPaths: [],
+            verifyCmd: cfg.verifyCmd,
+            verifyStatus: "SKIPPED",
+            parsedStatus: "CONTINUE",
+            summary: `DONE blocked by review gate: ${reviewCheck.reason ?? "review required"}`,
+          });
+          persistFn({
+            status: "running",
+            phase: "review-blocked",
+            lastOrchestratorStatus: "CONTINUE",
+            stopReason: reviewCheck.reason ?? "review_blocked",
+          });
+          continue;
+        }
+      }
       const exitCode = parsed.status === "DONE" ? 0 : parsed.status === "NEED_HUMAN" ? 2 : 1;
       persistFn({
         status: parsed.status === "DONE" ? "done" : parsed.status === "NEED_HUMAN" ? "need_human" : "error",
@@ -550,6 +690,33 @@ export async function runHeadlessLoop(
         applyParsed.parsedStatus !== "INVALID_OR_MISSING" &&
         !(Boolean(cfg.verifyCmd) && (applyParsed.appliedCount ?? applyParsed.appliedFiles.length) > 0 && applyParsed.verifyStatus !== "PASS") &&
         (applyParsed.haltReason === "max_turns_reached" || applyParsed.stopReason === "max_turns_reached");
+      if (isCleanDone) {
+        const reviewCheck = await ensureHeadReviewBeforeDone(cfg.workspace, client, schemaMap, {
+          requireReview,
+          log: logFn,
+        });
+        if (!reviewCheck.allowed) {
+          logFn(`Turn ${turn} [apply] DONE blocked by review gate: ${reviewCheck.reason}`);
+          writeRunnerHandout({
+            workspace: cfg.workspace,
+            turn,
+            goal: cfg.goal,
+            appliedFiles: applyParsed.appliedFiles,
+            rejectedPaths: applyParsed.rejectedPaths,
+            verifyCmd: cfg.verifyCmd,
+            verifyStatus: applyParsed.verifyStatus,
+            parsedStatus: "CONTINUE",
+            summary: `DONE blocked by review gate: ${reviewCheck.reason ?? "review required"}`,
+          });
+          persistFn({
+            status: "running",
+            phase: "review-blocked",
+            lastOrchestratorStatus: "CONTINUE",
+            stopReason: reviewCheck.reason ?? "review_blocked",
+          });
+          continue;
+        }
+      }
       logFn(`Halting loop after Turn ${turn} [apply] (${applyParsed.haltReason}): ${firstLine}`);
       persistFn({
         status: isCleanDone ? "done" : applyParsed.needHuman ? "need_human" : isIntentionalStop ? "stopped" : "error",

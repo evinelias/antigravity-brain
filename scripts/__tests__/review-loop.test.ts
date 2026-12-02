@@ -2,7 +2,8 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { buildConsultBrainSystemPrompt, buildConsultBrainUserPrompt } from "../brain-mcp.ts";
+import { buildConsultBrainSystemPrompt, buildConsultBrainUserPrompt, resolveReviewRequestModel } from "../brain-mcp.ts";
+import { ensureHeadReviewBeforeDone, type McpClientLike } from "../brain-runner.ts";
 import { computeSettingsRestartRequired, selectReviewComboTargets } from "../control-panel.ts";
 import { renderControlPanelHtml } from "../control-panel-ui.ts";
 import {
@@ -564,5 +565,132 @@ describe("Phase 39: strict verdict parsing, diff batching, and clean-tree gate",
       truncated: false,
       commitSha: sha,
     });
+  });
+});
+
+describe("Phase 43: review.reviewerModel resolution & headless ensureHeadReviewBeforeDone", () => {
+  test("resolveReviewRequestModel maps auto/blank to review.model and preserves pinned reviewerModel", () => {
+    expect(
+      resolveReviewRequestModel({
+        review: { ...DEFAULT_BRAIN_SETTINGS.review, model: "brain-review", reviewerModel: "auto" },
+      })
+    ).toBe("brain-review");
+    expect(
+      resolveReviewRequestModel({
+        review: { ...DEFAULT_BRAIN_SETTINGS.review, model: "brain-review", reviewerModel: "   " },
+      })
+    ).toBe("brain-review");
+    expect(
+      resolveReviewRequestModel({
+        review: { ...DEFAULT_BRAIN_SETTINGS.review, model: "brain-review", reviewerModel: "codex/gpt-6-luna-high" },
+      })
+    ).toBe("codex/gpt-6-luna-high");
+  });
+
+  test("ensureHeadReviewBeforeDone enforces clean, complete, matching HEAD review", async () => {
+    const repoDir = fs.mkdtempSync(path.join(process.cwd(), ".tmp-phase43-runner-"));
+    tempDirs.push(repoDir);
+    const run = (args: string[]) =>
+      spawnSync("git", args, { cwd: repoDir, shell: false, encoding: "utf8" });
+
+    expect(run(["init"]).status).toBe(0);
+    run(["config", "user.email", "test@example.com"]);
+    run(["config", "user.name", "Test User"]);
+    fs.writeFileSync(path.join(repoDir, "app.ts"), "export const x = 1;\n", "utf8");
+    expect(run(["add", "app.ts"]).status).toBe(0);
+    expect(run(["commit", "-m", "init"]).status).toBe(0);
+    const headSha = run(["rev-parse", "HEAD"]).stdout.trim();
+
+    const schemaMap = new Map<string, unknown>([
+      ["review_commit", { properties: { workspaceRoot: {}, commitRef: {} } }],
+    ]);
+    let calls = 0;
+    const noopClient: McpClientLike = {
+      callTool: async () => {
+        calls += 1;
+        return { content: [] };
+      },
+    };
+
+    // 1. requireReview: false skips review_commit
+    const disabled = await ensureHeadReviewBeforeDone(repoDir, noopClient, schemaMap, { requireReview: false });
+    expect(disabled).toEqual({ allowed: true, reason: null, invokedReview: false, reviewBlockedByFindings: false });
+    expect(calls).toBe(0);
+
+    // 2. Existing valid REVIEW.md for HEAD is reused without calling review_commit
+    fs.mkdirSync(path.join(repoDir, ".orchestrator"), { recursive: true });
+    fs.writeFileSync(
+      path.join(repoDir, ".orchestrator", "REVIEW.md"),
+      [
+        `Commit: ${headSha}`,
+        "ReviewComplete: true",
+        "ReviewedFiles: 1/1",
+        "Truncated: false",
+        "Verdict: APPROVE",
+      ].join("\n"),
+      "utf8"
+    );
+    const reused = await ensureHeadReviewBeforeDone(repoDir, noopClient, schemaMap, { requireReview: true });
+    expect(reused).toEqual({ allowed: true, reason: null, invokedReview: false, reviewBlockedByFindings: false });
+    expect(calls).toBe(0);
+
+    // 3. Stale REVIEW.md triggers review_commit; APPROVE_WITH_NOTES allows DONE
+    fs.writeFileSync(
+      path.join(repoDir, ".orchestrator", "REVIEW.md"),
+      `Commit: 0000000\nReviewComplete: true\nReviewedFiles: 1/1\nTruncated: false\nVerdict: APPROVE\n`,
+      "utf8"
+    );
+    const approveClient: McpClientLike = {
+      callTool: async () => {
+        calls += 1;
+        fs.writeFileSync(
+          path.join(repoDir, ".orchestrator", "REVIEW.md"),
+          `Commit: ${headSha}\nReviewComplete: true\nReviewedFiles: 1/1\nTruncated: false\nVerdict: APPROVE_WITH_NOTES\n`,
+          "utf8"
+        );
+        return { content: [] };
+      },
+    };
+    const refreshed = await ensureHeadReviewBeforeDone(repoDir, approveClient, schemaMap, { requireReview: true });
+    expect(refreshed).toEqual({ allowed: true, reason: null, invokedReview: true, reviewBlockedByFindings: false });
+    expect(calls).toBe(1);
+
+    // 4. Invoked review_commit returning CHANGES_RECOMMENDED + P1 blocks DONE
+    fs.unlinkSync(path.join(repoDir, ".orchestrator", "REVIEW.md"));
+    const changesClient: McpClientLike = {
+      callTool: async () => {
+        fs.writeFileSync(
+          path.join(repoDir, ".orchestrator", "REVIEW.md"),
+          [
+            `Commit: ${headSha}`,
+            "ReviewComplete: true",
+            "ReviewedFiles: 1/1",
+            "Truncated: false",
+            "Verdict: CHANGES_RECOMMENDED",
+            "## Findings",
+            "### [P1]",
+            "- Fix edge case",
+          ].join("\n"),
+          "utf8"
+        );
+        return { content: [] };
+      },
+    };
+    const blockedFindings = await ensureHeadReviewBeforeDone(repoDir, changesClient, schemaMap, { requireReview: true });
+    expect(blockedFindings.allowed).toBe(false);
+    expect(blockedFindings.invokedReview).toBe(true);
+    expect(blockedFindings.reviewBlockedByFindings).toBe(true);
+
+    // 5. Failing review_commit fails closed
+    fs.unlinkSync(path.join(repoDir, ".orchestrator", "REVIEW.md"));
+    const failingClient: McpClientLike = {
+      callTool: async () => {
+        throw new Error("network down");
+      },
+    };
+    const blockedErr = await ensureHeadReviewBeforeDone(repoDir, failingClient, schemaMap, { requireReview: true });
+    expect(blockedErr.allowed).toBe(false);
+    expect(blockedErr.invokedReview).toBe(true);
+    expect(blockedErr.reason).toContain("network down");
   });
 });

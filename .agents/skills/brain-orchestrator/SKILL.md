@@ -20,9 +20,9 @@ Every autonomous turn enforces strict separation of responsibilities across four
 
 ## Unanimous DONE Termination Rule
 - A phase or task is **NOT** complete after Hydrogen writes code or tests pass alone.
-- `ORCHESTRATOR_STATUS: DONE` may only be declared when **both** Neon (`brain-think`) and the latest post-commit ChatGPT review (`review_commit` → `.orchestrator/REVIEW.md` for `HEAD`) agree:
-  1. ChatGPT review verdict on the latest commit is `APPROVED` or `APPROVE_WITH_NOTES` with **0 real `P0` or `P1` findings** (or Neon explicitly triages any `P0`/`P1` finding as fixed and verified on a subsequent reviewed commit).
-  2. Neon (`brain-think`) audits the verified state plus `.orchestrator/REVIEW.md` and emits `ORCHESTRATOR_STATUS: DONE`.
+- `brainSettings.review.enabled` is the single source of truth for review gating (default `false` for fresh installs without Codex OAuth; toggleable in Control Panel `#settings` or `.omniroute-data/brain-settings.json`):
+  - **When `review.enabled` is `true`**, post-commit `review_commit` and the unanimous `DONE` gate are **mandatory and fail-closed**: `ORCHESTRATOR_STATUS: DONE` is only accepted when the working tree is clean, `REVIEW.md` matches `HEAD` with `ReviewComplete: true`, `Truncated: false`, verdict `APPROVE` or `APPROVE_WITH_NOTES`, and `0` real `P0`/`P1` findings.
+  - **When `review.enabled` is `false`**, `review_commit` is skipped (`SKIPPED`) unless `force: true` is passed, and Neon (`brain-think`) alone determines `ORCHESTRATOR_STATUS: DONE`.
 - If ChatGPT review raises any valid `P0` or `P1` finding, Neon must emit `ORCHESTRATOR_STATUS: CONTINUE` with a scoped fix prompt in `.orchestrator/NEXT_TASK.md` for Hydrogen, followed by a fresh commit, push, and `review_commit` cycle.
 
 ## Strict Worker Neutrality

@@ -5,7 +5,15 @@ import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkS
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
-import { loadBrainSettings } from "./lib/settings.ts";
+import { loadBrainSettings, type BrainSettings } from "./lib/settings.ts";
+
+export function resolveReviewRequestModel(settings: Pick<BrainSettings, "review">): string {
+  const pinned = settings.review.reviewerModel?.trim() ?? "";
+  if (!pinned || pinned.toLowerCase() === "auto") {
+    return settings.review.model?.trim() || "brain-review";
+  }
+  return pinned;
+}
 import {
   buildReviewerSystemPrompt,
   buildReviewerUserPrompt,
@@ -1255,6 +1263,7 @@ server.registerTool(
         // Control panel offline; keep clean fallback string
       }
 
+      const brainSettings = loadBrainSettings(BRAIN_HOME);
       const summary = {
         reachable: true,
         httpStatus: response.status,
@@ -1265,6 +1274,9 @@ server.registerTool(
         brainComboReady: modelIds.includes("brain-combo"),
         brainThinkReady: modelIds.includes("brain-think"),
         brainCodeReady: modelIds.includes("brain-code"),
+        reviewEnabled: brainSettings.review.enabled,
+        reviewerModel: brainSettings.review.reviewerModel,
+        resolvedReviewModel: resolveReviewRequestModel(brainSettings),
         routing,
         modelCount: modelIds.length,
         models: modelIds,
@@ -1936,7 +1948,7 @@ server.registerTool(
     }
 
     const { baseUrl, rawKey, apiKeyConfigured } = getConfig();
-    const targetModel = model?.trim() || brainSettings.review.model || "brain-review";
+    const targetModel = model?.trim() || resolveReviewRequestModel(brainSettings);
     if (!apiKeyConfigured) {
       return {
         content: [
