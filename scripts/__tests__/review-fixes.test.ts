@@ -115,7 +115,10 @@ describe("Phase 23: headless runner handout persistence & NEED_HUMAN halt", () =
     };
 
     const cfg = parseRunnerArgs(["--workspace", ws, "--verify", "bun test", "--max-turns", "5"]);
-    const exitCode = await runHeadlessLoop(cfg, mockClient, new Map(), { log: () => {} });
+    const exitCode = await runHeadlessLoop(cfg, mockClient, new Map(), {
+      log: () => {},
+      requireReview: false,
+    });
     expect(exitCode).toBe(0);
     expect(thinkTurn).toBe(2);
     expect(seenHandoutOnTurn2).toContain("Headless Runner Turn 1");
@@ -393,6 +396,7 @@ describe("Phase 25: text-only DONE halting & max_turns_reached stopped state", (
     const cfg = parseRunnerArgs(["--workspace", ws, "--verify", "bun run test", "--max-turns", "5"]);
     const exitCode = await runHeadlessLoop(cfg, mockClient, new Map(), {
       log: () => {},
+      requireReview: false,
       persistState: (p) => states.push({ status: p.status, stopReason: p.stopReason }),
     });
     expect(exitCode).toBe(0);
@@ -433,6 +437,7 @@ describe("Phase 25: text-only DONE halting & max_turns_reached stopped state", (
     const cfg = parseRunnerArgs(["--workspace", ws, "--max-turns", "5"]);
     const exitCode = await runHeadlessLoop(cfg, mockClient, new Map(), {
       log: () => {},
+      requireReview: false,
       persistState: (p) => states.push({ status: p.status, stopReason: p.stopReason }),
     });
     expect(exitCode).toBe(4);
@@ -464,6 +469,7 @@ describe("Phase 25: text-only DONE halting & max_turns_reached stopped state", (
     const cfg = parseRunnerArgs(["--workspace", ws, "--verify", "bun run test", "--max-turns", "5"]);
     const exitCode = await runHeadlessLoop(cfg, mockClient, new Map(), {
       log: () => {},
+      requireReview: false,
       persistState: (p) => states.push({ status: p.status, stopReason: p.stopReason }),
     });
     expect(exitCode).toBe(1);

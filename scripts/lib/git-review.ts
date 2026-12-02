@@ -491,28 +491,46 @@ function isEmptyOrNegativeFindingLine(line: string): boolean {
   return NEGATIVE_PLACEHOLDER_RE.test(stripped);
 }
 
+const HEX_SHA_RE = /^[0-9a-f]{7,40}$/i;
+
+function commitShaMatches(expected: string, actual: string): boolean {
+  const exp = expected.trim().toLowerCase();
+  const act = actual.trim().toLowerCase();
+  if (!HEX_SHA_RE.test(exp) || !HEX_SHA_RE.test(act)) return false;
+  return exp === act || act.startsWith(exp) || exp.startsWith(act);
+}
+
 const STRICT_VERDICT_ENUM = z.enum([
   "APPROVE",
   "APPROVED",
   "APPROVE_WITH_NOTES",
   "CHANGES_RECOMMENDED",
   "CHANGES_REQUESTED",
+  "REQUEST_CHANGES",
+  "DONE",
+  "CONTINUE",
+  "NEED_HUMAN",
 ]);
 
-const ReviewVerdictJsonSchema = z.object({
-  verdict: STRICT_VERDICT_ENUM,
-});
-
 const STANDALONE_VERDICT_LINE_RE =
-  /^\s*(?:[-*]\s*)?(?:\*\*)?(?:Verdict(?:\*\*)?\s*:\s*(?:\*\*)?\s*)?(?:\*\*)?(APPROVE|APPROVED|APPROVE_WITH_NOTES|CHANGES_RECOMMENDED|CHANGES_REQUESTED)(?:\*\*)?\s*$/;
+  /^\s*(?:[-*]\s*)?(?:\*\*)?(?:Verdict(?:\*\*)?\s*:\s*(?:\*\*)?\s*)?(?:\*\*)?(APPROVE|APPROVED|APPROVE_WITH_NOTES|CHANGES_RECOMMENDED|CHANGES_REQUESTED|REQUEST_CHANGES|DONE|CONTINUE|NEED_HUMAN)(?:\*\*)?\s*$/;
 
 const NEGATED_VERDICT_RE =
-  /\b(?:not|cannot\s+be|can't\s+be|never|do\s+not|don't|unable\s+to)\s+(?:be\s+)?(?:approve|approved|approve_with_notes)\b/i;
+  /\b(?:not|cannot\s+be|can't\s+be|never|do\s+not|don't|unable\s+to)\s+(?:be\s+)?(?:approve|approved|approve_with_notes|done)\b/i;
+
+const VERDICT_SEVERITY_RANK: Record<string, number> = {
+  APPROVE: 1,
+  APPROVE_WITH_NOTES: 2,
+  CONTINUE: 3,
+  CHANGES_RECOMMENDED: 4,
+  NEED_HUMAN: 5,
+  UNKNOWN: 6,
+};
 
 function normalizeParsedVerdict(raw?: string): string {
   if (!raw) return "UNKNOWN";
-  const upper = raw.toUpperCase();
-  if (upper === "APPROVED") return "APPROVE";
+  const upper = raw.trim().toUpperCase();
+  if (upper === "APPROVED" || upper === "DONE") return "APPROVE";
   if (upper === "REQUEST_CHANGES" || upper === "CHANGES_REQUESTED") return "CHANGES_RECOMMENDED";
   return upper;
 }
@@ -522,37 +540,261 @@ function isApprovingVerdict(verdict: string): boolean {
   return upper === "APPROVE" || upper === "APPROVED" || upper === "APPROVE_WITH_NOTES";
 }
 
-function extractStrictJsonVerdicts(markdown: string): string[] {
-  const verdicts: string[] = [];
-  const candidates: string[] = [];
+function pickStricterVerdict(a: string, b: string): string {
+  const rankA = VERDICT_SEVERITY_RANK[a] ?? VERDICT_SEVERITY_RANK.UNKNOWN;
+  const rankB = VERDICT_SEVERITY_RANK[b] ?? VERDICT_SEVERITY_RANK.UNKNOWN;
+  return rankB > rankA ? b : a;
+}
 
-  const trimmed = markdown.trim();
-  if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
-    candidates.push(trimmed);
+interface SeverityCounts {
+  P0: number;
+  P1: number;
+  P2: number;
+}
+
+interface ParsedStructuredJsonPayload {
+  verdict: string;
+  commitSha: string | null;
+  reviewComplete: boolean | null;
+  truncated: boolean | null;
+  reviewedFileCount: number | null;
+  totalFileCount: number | null;
+  counts: SeverityCounts;
+}
+
+const REVIEW_JSON_SIGNAL_KEYS = new Set([
+  "verdict",
+  "reviewComplete",
+  "reviewedFiles",
+  "reviewedFileCount",
+  "totalFiles",
+  "totalFileCount",
+  "truncated",
+  "commitSha",
+  "findings",
+  "counts",
+  "p0Count",
+  "p1Count",
+  "p2Count",
+  "p0",
+  "p1",
+  "p2",
+  "P0",
+  "P1",
+  "P2",
+]);
+
+function readNonNegativeInt(value: unknown): { ok: true; value: number } | { ok: false } {
+  if (typeof value === "number" && Number.isInteger(value) && value >= 0) {
+    return { ok: true, value };
   }
+  return { ok: false };
+}
 
-  const fenceRe = /```(?:json)?\s*\r?\n([\s\S]*?)```/gi;
-  let match: RegExpExecArray | null;
-  while ((match = fenceRe.exec(markdown)) !== null) {
-    const body = match[1].trim();
-    if (body.startsWith("{") && body.endsWith("}")) {
-      candidates.push(body);
-    }
-  }
+function parseJsonSeverityCounts(obj: Record<string, unknown>): { ok: true; counts: SeverityCounts } | { ok: false } {
+  const counts: SeverityCounts = { P0: 0, P1: 0, P2: 0 };
 
-  for (const candidate of candidates) {
-    try {
-      const parsed = JSON.parse(candidate);
-      const checked = ReviewVerdictJsonSchema.safeParse(parsed);
-      if (checked.success) {
-        verdicts.push(normalizeParsedVerdict(checked.data.verdict));
+  const applyCountField = (source: Record<string, unknown>, key: "P0" | "P1" | "P2", aliases: string[]): boolean => {
+    for (const alias of aliases) {
+      if (alias in source && source[alias] !== undefined) {
+        const parsed = readNonNegativeInt(source[alias]);
+        if (!parsed.ok) return false;
+        counts[key] = Math.max(counts[key], parsed.value);
       }
-    } catch {
-      // Ignore invalid JSON blocks
+    }
+    return true;
+  };
+
+  if (
+    !applyCountField(obj, "P0", ["p0Count", "p0", "P0"]) ||
+    !applyCountField(obj, "P1", ["p1Count", "p1", "P1"]) ||
+    !applyCountField(obj, "P2", ["p2Count", "p2", "P2"])
+  ) {
+    return { ok: false };
+  }
+
+  if ("counts" in obj && obj.counts !== undefined) {
+    if (typeof obj.counts !== "object" || obj.counts === null || Array.isArray(obj.counts)) {
+      return { ok: false };
+    }
+    const countsObj = obj.counts as Record<string, unknown>;
+    if (
+      !applyCountField(countsObj, "P0", ["p0Count", "p0", "P0"]) ||
+      !applyCountField(countsObj, "P1", ["p1Count", "p1", "P1"]) ||
+      !applyCountField(countsObj, "P2", ["p2Count", "p2", "P2"])
+    ) {
+      return { ok: false };
     }
   }
 
-  return verdicts;
+  if ("findings" in obj && obj.findings !== undefined) {
+    const fromFindings: SeverityCounts = { P0: 0, P1: 0, P2: 0 };
+    if (Array.isArray(obj.findings)) {
+      for (const item of obj.findings) {
+        if (typeof item === "string") {
+          const m = item.match(/\[(P[012])\]/i);
+          if (m?.[1]) {
+            const rest = item.replace(/\[P[012]\]\s*:?\s*/i, "").trim();
+            if (!isEmptyOrNegativeFindingLine(rest)) {
+              fromFindings[m[1].toUpperCase() as "P0" | "P1" | "P2"] += 1;
+            }
+          }
+        } else if (typeof item === "object" && item !== null && !Array.isArray(item)) {
+          const rec = item as Record<string, unknown>;
+          const sev = typeof rec.severity === "string" ? rec.severity.trim().toUpperCase() : "";
+          if (sev !== "P0" && sev !== "P1" && sev !== "P2") {
+            return { ok: false };
+          }
+          fromFindings[sev] += 1;
+        } else {
+          return { ok: false };
+        }
+      }
+    } else if (typeof obj.findings === "object" && obj.findings !== null) {
+      const grouped = obj.findings as Record<string, unknown>;
+      const bucketAliases: Array<["P0" | "P1" | "P2", string[]]> = [
+        ["P0", ["P0", "p0"]],
+        ["P1", ["P1", "p1"]],
+        ["P2", ["P2", "p2"]],
+      ];
+      for (const [sev, aliases] of bucketAliases) {
+        for (const alias of aliases) {
+          if (alias in grouped && grouped[alias] !== undefined) {
+            const val = grouped[alias];
+            if (Array.isArray(val)) {
+              for (const entry of val) {
+                if (typeof entry === "string" && isEmptyOrNegativeFindingLine(entry)) {
+                  continue;
+                }
+                fromFindings[sev] += 1;
+              }
+            } else {
+              const parsed = readNonNegativeInt(val);
+              if (!parsed.ok) return { ok: false };
+              fromFindings[sev] = Math.max(fromFindings[sev], parsed.value);
+            }
+          }
+        }
+      }
+    } else {
+      return { ok: false };
+    }
+
+    counts.P0 = Math.max(counts.P0, fromFindings.P0);
+    counts.P1 = Math.max(counts.P1, fromFindings.P1);
+    counts.P2 = Math.max(counts.P2, fromFindings.P2);
+  }
+
+  return { ok: true, counts };
+}
+
+function parseStructuredReviewJsonObject(
+  raw: unknown
+): { status: "valid"; payload: ParsedStructuredJsonPayload } | { status: "invalid" } | { status: "unrelated" } {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return { status: "invalid" };
+  }
+  const obj = raw as Record<string, unknown>;
+  const hasSignalKey = Object.keys(obj).some((k) => REVIEW_JSON_SIGNAL_KEYS.has(k));
+  if (!hasSignalKey) {
+    return { status: "unrelated" };
+  }
+
+  if (typeof obj.verdict !== "string") {
+    return { status: "invalid" };
+  }
+  if (NEGATED_VERDICT_RE.test(obj.verdict)) {
+    return { status: "invalid" };
+  }
+  const checkedVerdict = STRICT_VERDICT_ENUM.safeParse(obj.verdict.trim().toUpperCase());
+  if (!checkedVerdict.success) {
+    return { status: "invalid" };
+  }
+  const verdict = normalizeParsedVerdict(checkedVerdict.data);
+
+  let commitSha: string | null = null;
+  for (const shaKey of ["commitSha", "commit", "sha"]) {
+    if (shaKey in obj && obj[shaKey] !== undefined && obj[shaKey] !== null) {
+      if (typeof obj[shaKey] !== "string") return { status: "invalid" };
+      const trimmedSha = obj[shaKey].trim();
+      if (trimmedSha.length > 0) {
+        if (!HEX_SHA_RE.test(trimmedSha)) return { status: "invalid" };
+        const normalizedSha = trimmedSha.toLowerCase();
+        if (commitSha && !commitShaMatches(commitSha, normalizedSha)) {
+          return { status: "invalid" };
+        }
+        commitSha = normalizedSha;
+      }
+    }
+  }
+
+  let reviewComplete: boolean | null = null;
+  if ("reviewComplete" in obj && obj.reviewComplete !== undefined) {
+    if (typeof obj.reviewComplete !== "boolean") return { status: "invalid" };
+    reviewComplete = obj.reviewComplete;
+  }
+
+  let truncated: boolean | null = null;
+  if ("truncated" in obj && obj.truncated !== undefined) {
+    if (typeof obj.truncated !== "boolean") return { status: "invalid" };
+    truncated = obj.truncated;
+  }
+
+  let reviewedFileCount: number | null = null;
+  let totalFileCount: number | null = null;
+
+  if ("reviewedFiles" in obj && obj.reviewedFiles !== undefined) {
+    const rf = obj.reviewedFiles;
+    if (typeof rf === "string") {
+      const ratio = rf.match(/^\s*(\d+)\s*(?:\/|of)\s*(\d+)\s*$/i);
+      if (!ratio) return { status: "invalid" };
+      reviewedFileCount = Number.parseInt(ratio[1], 10);
+      totalFileCount = Number.parseInt(ratio[2], 10);
+    } else if (typeof rf === "number") {
+      const n = readNonNegativeInt(rf);
+      if (!n.ok) return { status: "invalid" };
+      reviewedFileCount = n.value;
+    } else if (Array.isArray(rf)) {
+      if (!rf.every((entry) => typeof entry === "string" && entry.trim().length > 0)) {
+        return { status: "invalid" };
+      }
+      reviewedFileCount = rf.length;
+    } else {
+      return { ok: false } as never;
+    }
+  }
+
+  if ("reviewedFileCount" in obj && obj.reviewedFileCount !== undefined) {
+    const n = readNonNegativeInt(obj.reviewedFileCount);
+    if (!n.ok) return { status: "invalid" };
+    reviewedFileCount = n.value;
+  }
+
+  for (const totalKey of ["totalFileCount", "totalFiles"]) {
+    if (totalKey in obj && obj[totalKey] !== undefined) {
+      const n = readNonNegativeInt(obj[totalKey]);
+      if (!n.ok) return { status: "invalid" };
+      totalFileCount = n.value;
+    }
+  }
+
+  const parsedCounts = parseJsonSeverityCounts(obj);
+  if (!parsedCounts.ok) {
+    return { status: "invalid" };
+  }
+
+  return {
+    status: "valid",
+    payload: {
+      verdict,
+      commitSha,
+      reviewComplete,
+      truncated,
+      reviewedFileCount,
+      totalFileCount,
+      counts: parsedCounts.counts,
+    },
+  };
 }
 
 function stripCodeFences(markdown: string): string {
@@ -586,172 +828,70 @@ function stripCodeFences(markdown: string): string {
   return out.join("\n");
 }
 
-function parseStrictVerdict(markdown: string): string {
-  const matchedVerdicts = new Set<string>();
-  const lines = stripCodeFences(markdown).split(/\r?\n/);
-  let inVerdictSection = false;
-  let inBatchSection = false;
-  let hasNegatedVerdict = false;
+interface ParsedScopeResult {
+  verdict: string | null;
+  hasMalformedOrInvalidJson: boolean;
+  unfencedLines: string[];
+  jsonPayloads: ParsedStructuredJsonPayload[];
+  counts: SeverityCounts;
+}
 
-  for (const line of lines) {
-    const trimmed = line.trim();
+function splitTopLevelAndBatches(markdown: string): { topLevel: string; batches: string[] } {
+  const topLines: string[] = [];
+  const batches: string[][] = [];
+  let currentBatch: string[] | null = null;
+  let activeFence: { char: "`" | "~"; len: number } | null = null;
 
-    if (/^###\s+Batch\s+\d+\/\d+\b/i.test(trimmed)) {
-      inBatchSection = true;
-      inVerdictSection = false;
-      continue;
-    }
-    if (inBatchSection) {
-      continue;
-    }
-
-    const headingMatch = trimmed.match(/^(#{1,6})\s+(.*)$/);
-    if (headingMatch) {
-      const level = headingMatch[1].length;
-      const headingText = headingMatch[2].trim();
-      if (level <= 2) {
-        inVerdictSection = /^verdict\b/i.test(headingText);
+  for (const line of markdown.split(/\r?\n/)) {
+    if (activeFence) {
+      const closeMatch = line.match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/);
+      if (
+        closeMatch &&
+        closeMatch[1][0] === activeFence.char &&
+        closeMatch[1].length >= activeFence.len
+      ) {
+        activeFence = null;
       }
+      if (currentBatch) currentBatch.push(line);
+      else topLines.push(line);
       continue;
     }
 
-    if (inVerdictSection && NEGATED_VERDICT_RE.test(trimmed)) {
-      hasNegatedVerdict = true;
+    const openMatch = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+    if (openMatch) {
+      const char = openMatch[1][0] as "`" | "~";
+      const info = openMatch[2] ?? "";
+      if (!(char === "`" && info.includes("`"))) {
+        activeFence = { char, len: openMatch[1].length };
+      }
+      if (currentBatch) currentBatch.push(line);
+      else topLines.push(line);
+      continue;
     }
 
-    const standaloneMatch = line.match(STANDALONE_VERDICT_LINE_RE);
-    if (standaloneMatch?.[1]) {
-      matchedVerdicts.add(normalizeParsedVerdict(standaloneMatch[1]));
+    if (/^###\s+Batch\s+\d+\/\d+\b/i.test(line.trim())) {
+      currentBatch = [];
+      batches.push(currentBatch);
+      continue;
     }
-  }
 
-  for (const jsonVerdict of extractStrictJsonVerdicts(markdown)) {
-    matchedVerdicts.add(jsonVerdict);
-  }
-
-  if (hasNegatedVerdict || matchedVerdicts.size !== 1) {
-    return "UNKNOWN";
-  }
-
-  return Array.from(matchedVerdicts)[0];
-}
-
-export function extractReviewCommitSha(markdown: string): string | null {
-  const unfenced = stripCodeFences(markdown);
-  const patterns = [
-    /-\s*\*\*SHA\*\*:\s*`?([0-9a-fA-F]{7,40})`?/i,
-    /-\s*\*\*Commit(?:\s+SHA)?\*\*:\s*`?([0-9a-fA-F]{7,40})`?/i,
-    /^#+\s*.*?\bcommit\b[\s:`(-]+([0-9a-fA-F]{7,40})\b/im,
-    /\b(?:commit|sha)\s*:\s*`?([0-9a-fA-F]{7,40})`?/i,
-  ];
-  for (const re of patterns) {
-    const match = unfenced.match(re);
-    if (match?.[1]) {
-      return match[1].toLowerCase();
-    }
-  }
-  return null;
-}
-
-function parseBooleanValue(raw: string): boolean | null {
-  const normalized = raw.trim().toLowerCase();
-  if (normalized === "true" || normalized === "yes" || normalized === "complete") return true;
-  if (normalized === "false" || normalized === "no" || normalized === "incomplete" || normalized === "partial") {
-    return false;
-  }
-  return null;
-}
-
-export function parseReviewMetadata(markdown: string): ParsedReviewMetadata {
-  const unfenced = stripCodeFences(markdown);
-  const commitSha = extractReviewCommitSha(unfenced);
-
-  let explicitComplete: boolean | null = null;
-  let explicitTruncated: boolean | null = null;
-  let reviewedFileCount: number | null = null;
-  let totalFileCount: number | null = null;
-
-  const completeMatch = unfenced.match(
-    /(?:^|\r?\n)\s*(?:[-*]\s*)?(?:\*\*)?(?:Review\s+Complete|reviewComplete)(?:\*\*)?\s*:\s*(?:\*\*)?(true|false|yes|no|complete|incomplete|partial)(?:\*\*)?/i
-  );
-  if (completeMatch?.[1]) {
-    explicitComplete = parseBooleanValue(completeMatch[1]);
-  }
-
-  const truncatedMatch = unfenced.match(
-    /(?:^|\r?\n)\s*(?:[-*]\s*)?(?:\*\*)?(?:(?:Diff\s+)?Truncated|truncated)(?:\*\*)?\s*:\s*(?:\*\*)?(true|false|yes|no)(?:\*\*)?/i
-  );
-  if (truncatedMatch?.[1]) {
-    explicitTruncated = parseBooleanValue(truncatedMatch[1]);
-  }
-
-  const ratioMatch = unfenced.match(
-    /(?:^|\r?\n)\s*(?:[-*]\s*)?(?:\*\*)?(?:Reviewed\s*Files|Files\s+Reviewed|File\s+Coverage)(?:\*\*)?\s*:\s*(?:\*\*)?(\d+)\s*(?:\/|of)\s*(\d+)(?:\*\*)?/i
-  );
-  if (ratioMatch?.[1] && ratioMatch?.[2]) {
-    reviewedFileCount = Number.parseInt(ratioMatch[1], 10);
-    totalFileCount = Number.parseInt(ratioMatch[2], 10);
-  } else {
-    const reviewedMatch = unfenced.match(
-      /(?:^|\r?\n)\s*(?:[-*]\s*)?(?:\*\*)?(?:Reviewed\s+File\s+Count|reviewedFileCount)(?:\*\*)?\s*:\s*(?:\*\*)?(\d+)(?:\*\*)?/i
-    );
-    if (reviewedMatch?.[1]) {
-      reviewedFileCount = Number.parseInt(reviewedMatch[1], 10);
-    }
-    const totalMatch = unfenced.match(
-      /(?:^|\r?\n)\s*(?:[-*]\s*)?(?:\*\*)?(?:Total\s+File\s+Count|Total\s+Files|totalFileCount)(?:\*\*)?\s*:\s*(?:\*\*)?(\d+)(?:\*\*)?/i
-    );
-    if (totalMatch?.[1]) {
-      totalFileCount = Number.parseInt(totalMatch[1], 10);
-    }
-  }
-
-  const hasTruncatedMarker = /\[DIFF TRUNCATED\b/i.test(unfenced);
-  const truncated = explicitTruncated === true || hasTruncatedMarker;
-
-  let reviewComplete: boolean;
-  if (truncated) {
-    reviewComplete = false;
-  } else if (explicitComplete !== null) {
-    reviewComplete = explicitComplete;
-  } else if (reviewedFileCount !== null && totalFileCount !== null) {
-    reviewComplete = reviewedFileCount >= totalFileCount;
-  } else {
-    reviewComplete = false;
-  }
-
-  if (reviewedFileCount !== null && totalFileCount !== null && reviewedFileCount < totalFileCount) {
-    reviewComplete = false;
+    if (currentBatch) currentBatch.push(line);
+    else topLines.push(line);
   }
 
   return {
-    reviewComplete,
-    reviewedFileCount,
-    totalFileCount,
-    truncated,
-    commitSha,
+    topLevel: topLines.join("\n"),
+    batches: batches.map((b) => b.join("\n")),
   };
 }
 
-export function parseReviewSummary(markdown: string): ParsedReviewSummary {
-  const verdict = parseStrictVerdict(markdown);
-
-  const counts = { P0: 0, P1: 0, P2: 0 };
-  const lines = markdown.split(/\r?\n/);
+function parseMarkdownFindings(unfencedLines: string[]): SeverityCounts {
+  const counts: SeverityCounts = { P0: 0, P1: 0, P2: 0 };
   let currentBucket: "P0" | "P1" | "P2" | null = null;
   let inFindingsSection = false;
-  let inCodeFence = false;
 
-  for (const line of lines) {
+  for (const line of unfencedLines) {
     const trimmed = line.trim();
-    if (/^```/.test(trimmed)) {
-      inCodeFence = !inCodeFence;
-      continue;
-    }
-    if (inCodeFence) {
-      continue;
-    }
-
     const headingMatch = trimmed.match(/^(#{1,6})\s+(.*)$/);
     if (headingMatch) {
       const level = headingMatch[1].length;
@@ -815,21 +955,417 @@ export function parseReviewSummary(markdown: string): ParsedReviewSummary {
     }
   }
 
+  return counts;
+}
+
+function parseScope(scopeText: string): ParsedScopeResult {
+  const trimmed = scopeText.trim();
+  const jsonPayloads: ParsedStructuredJsonPayload[] = [];
+  let hasMalformedOrInvalidJson = false;
+
+  // Standalone raw JSON payload (including truncated/malformed JSON starting with '{')
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      const checked = parseStructuredReviewJsonObject(parsed);
+      if (checked.status === "valid") {
+        jsonPayloads.push(checked.payload);
+        return {
+          verdict: checked.payload.verdict,
+          hasMalformedOrInvalidJson: false,
+          unfencedLines: [],
+          jsonPayloads,
+          counts: { ...checked.payload.counts },
+        };
+      }
+      hasMalformedOrInvalidJson = true;
+    } catch {
+      hasMalformedOrInvalidJson = true;
+    }
+    return {
+      verdict: "UNKNOWN",
+      hasMalformedOrInvalidJson,
+      unfencedLines: [],
+      jsonPayloads: [],
+      counts: { P0: 0, P1: 0, P2: 0 },
+    };
+  }
+
+  const unfencedLines: string[] = [];
+  const matchedVerdicts = new Set<string>();
+  let hasNegatedVerdict = false;
+  let currentSection: "preamble" | "verdict" | "other" = "preamble";
+  let activeFence: {
+    char: "`" | "~";
+    len: number;
+    lang: string;
+    section: "preamble" | "verdict" | "other";
+    lines: string[];
+  } | null = null;
+  let inlineJsonBuffer: string[] | null = null;
+
+  const evaluateJsonCandidate = (body: string, section: "preamble" | "verdict" | "other", explicitJsonLang: boolean) => {
+    const cleanBody = body.trim();
+    if (!cleanBody) {
+      if (section === "verdict" && explicitJsonLang) {
+        hasMalformedOrInvalidJson = true;
+      }
+      return;
+    }
+    if (!cleanBody.startsWith("{") && !explicitJsonLang) {
+      return;
+    }
+    try {
+      const parsed = JSON.parse(cleanBody);
+      const checked = parseStructuredReviewJsonObject(parsed);
+      if (checked.status === "valid") {
+        jsonPayloads.push(checked.payload);
+        matchedVerdicts.add(checked.payload.verdict);
+      } else if (checked.status === "invalid") {
+        hasMalformedOrInvalidJson = true;
+      } else if (section === "verdict") {
+        hasMalformedOrInvalidJson = true;
+      }
+    } catch {
+      if (section === "verdict" || explicitJsonLang || cleanBody.startsWith("{")) {
+        hasMalformedOrInvalidJson = true;
+      }
+    }
+  };
+
+  const flushInlineJsonBuffer = () => {
+    if (inlineJsonBuffer) {
+      evaluateJsonCandidate(inlineJsonBuffer.join("\n"), "verdict", true);
+      inlineJsonBuffer = null;
+    }
+  };
+
+  for (const line of scopeText.split(/\r?\n/)) {
+    if (activeFence) {
+      const closeMatch = line.match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/);
+      if (
+        closeMatch &&
+        closeMatch[1][0] === activeFence.char &&
+        closeMatch[1].length >= activeFence.len
+      ) {
+        const isJsonLang = activeFence.lang === "json" || activeFence.lang === "";
+        if (isJsonLang && (activeFence.section === "verdict" || activeFence.section === "preamble")) {
+          evaluateJsonCandidate(
+            activeFence.lines.join("\n"),
+            activeFence.section,
+            activeFence.lang === "json"
+          );
+        }
+        activeFence = null;
+      } else {
+        activeFence.lines.push(line);
+      }
+      continue;
+    }
+
+    const openMatch = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+    if (openMatch) {
+      const char = openMatch[1][0] as "`" | "~";
+      const info = openMatch[2] ?? "";
+      if (!(char === "`" && info.includes("`"))) {
+        flushInlineJsonBuffer();
+        const lang = info.trim().split(/\s+/)[0]?.toLowerCase() ?? "";
+        activeFence = {
+          char,
+          len: openMatch[1].length,
+          lang,
+          section: currentSection,
+          lines: [],
+        };
+        continue;
+      }
+    }
+
+    const lineTrimmed = line.trim();
+    const headingMatch = lineTrimmed.match(/^(#{1,6})\s+(.*)$/);
+    if (headingMatch) {
+      flushInlineJsonBuffer();
+      const level = headingMatch[1].length;
+      const headingText = headingMatch[2].trim();
+      if (level >= 2) {
+        if (/^(?:(?:review|batch)\s+)?verdict\b/i.test(headingText)) {
+          currentSection = "verdict";
+        } else {
+          currentSection = "other";
+        }
+      }
+      unfencedLines.push(line);
+      continue;
+    }
+
+    if (inlineJsonBuffer) {
+      inlineJsonBuffer.push(line);
+      if (lineTrimmed.endsWith("}")) {
+        try {
+          JSON.parse(inlineJsonBuffer.join("\n"));
+          flushInlineJsonBuffer();
+        } catch {
+          // Keep buffering until verdict section ends or closing brace completes JSON
+        }
+      }
+      continue;
+    }
+
+    if (currentSection === "verdict" && lineTrimmed.startsWith("{")) {
+      inlineJsonBuffer = [line];
+      if (lineTrimmed.endsWith("}")) {
+        flushInlineJsonBuffer();
+      }
+      continue;
+    }
+
+    unfencedLines.push(line);
+
+    if (currentSection === "verdict" && NEGATED_VERDICT_RE.test(lineTrimmed)) {
+      hasNegatedVerdict = true;
+    }
+
+    const standaloneMatch = line.match(STANDALONE_VERDICT_LINE_RE);
+    if (standaloneMatch?.[1]) {
+      matchedVerdicts.add(normalizeParsedVerdict(standaloneMatch[1]));
+    }
+  }
+
+  flushInlineJsonBuffer();
+
+  // Fail closed if a JSON verdict fence was left unterminated (truncated)
+  if (activeFence) {
+    const isJsonLang = activeFence.lang === "json" || activeFence.lang === "";
+    if (isJsonLang && (activeFence.section === "verdict" || activeFence.section === "preamble")) {
+      const body = activeFence.lines.join("\n").trim();
+      if (activeFence.lang === "json" || body.startsWith("{")) {
+        hasMalformedOrInvalidJson = true;
+      }
+    }
+  }
+
+  const mdCounts = parseMarkdownFindings(unfencedLines);
+  const jsonCounts: SeverityCounts = { P0: 0, P1: 0, P2: 0 };
+  for (const payload of jsonPayloads) {
+    jsonCounts.P0 = Math.max(jsonCounts.P0, payload.counts.P0);
+    jsonCounts.P1 = Math.max(jsonCounts.P1, payload.counts.P1);
+    jsonCounts.P2 = Math.max(jsonCounts.P2, payload.counts.P2);
+  }
+  const counts: SeverityCounts = {
+    P0: Math.max(mdCounts.P0, jsonCounts.P0),
+    P1: Math.max(mdCounts.P1, jsonCounts.P1),
+    P2: Math.max(mdCounts.P2, jsonCounts.P2),
+  };
+
+  let verdict: string | null;
+  if (hasMalformedOrInvalidJson || hasNegatedVerdict || matchedVerdicts.size > 1) {
+    verdict = "UNKNOWN";
+  } else if (matchedVerdicts.size === 1) {
+    verdict = Array.from(matchedVerdicts)[0];
+  } else {
+    verdict = null;
+  }
+
+  return {
+    verdict,
+    hasMalformedOrInvalidJson,
+    unfencedLines,
+    jsonPayloads,
+    counts,
+  };
+}
+
+export function parseStrictVerdict(markdown: string): string {
+  const { topLevel, batches } = splitTopLevelAndBatches(markdown);
+  const topScope = parseScope(topLevel);
+  const batchScopes = batches.map((b) => parseScope(b));
+
+  const batchVerdicts = batchScopes
+    .map((s) => s.verdict)
+    .filter((v): v is string => v !== null);
+
+  let strictestBatchVerdict: string | null = null;
+  for (const bv of batchVerdicts) {
+    strictestBatchVerdict = strictestBatchVerdict ? pickStricterVerdict(strictestBatchVerdict, bv) : bv;
+  }
+
+  if (topScope.verdict === null && strictestBatchVerdict === null) {
+    return "UNKNOWN";
+  }
+  if (topScope.verdict === null) {
+    return strictestBatchVerdict!;
+  }
+  if (strictestBatchVerdict === null) {
+    return topScope.verdict;
+  }
+  return pickStricterVerdict(topScope.verdict, strictestBatchVerdict);
+}
+
+export function extractReviewCommitSha(markdown: string): string | null {
+  const { topLevel } = splitTopLevelAndBatches(markdown);
+  const topScope = parseScope(topLevel);
+  const unfenced = stripCodeFences(markdown);
+  const patterns = [
+    /-\s*\*\*SHA\*\*:\s*`?([0-9a-fA-F]{7,40})`?/i,
+    /-\s*\*\*Commit(?:\s+SHA)?\*\*:\s*`?([0-9a-fA-F]{7,40})`?/i,
+    /^#+\s*.*?\bcommit\b[\s:`(-]+([0-9a-fA-F]{7,40})\b/im,
+    /\b(?:commit|sha)\s*:\s*`?([0-9a-fA-F]{7,40})`?/i,
+  ];
+  let proseSha: string | null = null;
+  for (const re of patterns) {
+    const match = unfenced.match(re);
+    if (match?.[1]) {
+      proseSha = match[1].toLowerCase();
+      break;
+    }
+  }
+
+  let jsonSha: string | null = null;
+  for (const payload of topScope.jsonPayloads) {
+    if (payload.commitSha) {
+      if (jsonSha && !commitShaMatches(jsonSha, payload.commitSha)) {
+        return null;
+      }
+      jsonSha = payload.commitSha;
+    }
+  }
+
+  if (proseSha && jsonSha && !commitShaMatches(proseSha, jsonSha)) {
+    return null;
+  }
+  return proseSha ?? jsonSha;
+}
+
+function parseBooleanValue(raw: string): boolean | null {
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === "true" || normalized === "yes" || normalized === "complete") return true;
+  if (normalized === "false" || normalized === "no" || normalized === "incomplete" || normalized === "partial") {
+    return false;
+  }
+  return null;
+}
+
+export function parseReviewMetadata(markdown: string): ParsedReviewMetadata {
+  const { topLevel, batches } = splitTopLevelAndBatches(markdown);
+  const topScope = parseScope(topLevel);
+  const batchScopes = batches.map((b) => parseScope(b));
+  const hasAnyInvalidJson =
+    topScope.hasMalformedOrInvalidJson || batchScopes.some((s) => s.hasMalformedOrInvalidJson);
+
+  const unfenced = stripCodeFences(markdown);
+  const commitSha = extractReviewCommitSha(markdown);
+
+  let explicitComplete: boolean | null = null;
+  let explicitTruncated: boolean | null = null;
+  let reviewedFileCount: number | null = null;
+  let totalFileCount: number | null = null;
+
+  const completeMatch = unfenced.match(
+    /(?:^|\r?\n)\s*(?:[-*]\s*)?(?:\*\*)?(?:Review\s+Complete|reviewComplete)(?:\*\*)?\s*:\s*(?:\*\*)?(true|false|yes|no|complete|incomplete|partial)(?:\*\*)?/i
+  );
+  if (completeMatch?.[1]) {
+    explicitComplete = parseBooleanValue(completeMatch[1]);
+  }
+
+  const truncatedMatch = unfenced.match(
+    /(?:^|\r?\n)\s*(?:[-*]\s*)?(?:\*\*)?(?:(?:Diff\s+)?Truncated|truncated)(?:\*\*)?\s*:\s*(?:\*\*)?(true|false|yes|no)(?:\*\*)?/i
+  );
+  if (truncatedMatch?.[1]) {
+    explicitTruncated = parseBooleanValue(truncatedMatch[1]);
+  }
+
+  const ratioMatch = unfenced.match(
+    /(?:^|\r?\n)\s*(?:[-*]\s*)?(?:\*\*)?(?:Reviewed\s*Files|Files\s+Reviewed|File\s+Coverage)(?:\*\*)?\s*:\s*(?:\*\*)?(\d+)\s*(?:\/|of)\s*(\d+)(?:\*\*)?/i
+  );
+  if (ratioMatch?.[1] && ratioMatch?.[2]) {
+    reviewedFileCount = Number.parseInt(ratioMatch[1], 10);
+    totalFileCount = Number.parseInt(ratioMatch[2], 10);
+  } else {
+    const reviewedMatch = unfenced.match(
+      /(?:^|\r?\n)\s*(?:[-*]\s*)?(?:\*\*)?(?:Reviewed\s+File\s+Count|reviewedFileCount)(?:\*\*)?\s*:\s*(?:\*\*)?(\d+)(?:\*\*)?/i
+    );
+    if (reviewedMatch?.[1]) {
+      reviewedFileCount = Number.parseInt(reviewedMatch[1], 10);
+    }
+    const totalMatch = unfenced.match(
+      /(?:^|\r?\n)\s*(?:[-*]\s*)?(?:\*\*)?(?:Total\s+File\s+Count|Total\s+Files|totalFileCount)(?:\*\*)?\s*:\s*(?:\*\*)?(\d+)(?:\*\*)?/i
+    );
+    if (totalMatch?.[1]) {
+      totalFileCount = Number.parseInt(totalMatch[1], 10);
+    }
+  }
+
+  let jsonIncomplete = false;
+  let jsonCompleteTrue = false;
+  let jsonTruncated = false;
+
+  for (const payload of topScope.jsonPayloads) {
+    if (payload.reviewComplete === false) jsonIncomplete = true;
+    if (payload.reviewComplete === true) jsonCompleteTrue = true;
+    if (payload.truncated === true) jsonTruncated = true;
+    if (payload.reviewedFileCount !== null) {
+      reviewedFileCount =
+        reviewedFileCount === null ? payload.reviewedFileCount : Math.min(reviewedFileCount, payload.reviewedFileCount);
+    }
+    if (payload.totalFileCount !== null) {
+      totalFileCount =
+        totalFileCount === null ? payload.totalFileCount : Math.max(totalFileCount, payload.totalFileCount);
+    }
+  }
+
+  const hasTruncatedMarker = /\[DIFF TRUNCATED\b/i.test(unfenced);
+  const truncated = explicitTruncated === true || jsonTruncated || hasTruncatedMarker;
+
+  let reviewComplete: boolean;
+  if (truncated || hasAnyInvalidJson || jsonIncomplete) {
+    reviewComplete = false;
+  } else if (explicitComplete !== null) {
+    reviewComplete = explicitComplete;
+  } else if (jsonCompleteTrue) {
+    reviewComplete = true;
+  } else if (reviewedFileCount !== null && totalFileCount !== null) {
+    reviewComplete = reviewedFileCount >= totalFileCount;
+  } else {
+    reviewComplete = false;
+  }
+
+  if (reviewedFileCount !== null && totalFileCount !== null && reviewedFileCount < totalFileCount) {
+    reviewComplete = false;
+  }
+
+  return {
+    reviewComplete,
+    reviewedFileCount,
+    totalFileCount,
+    truncated,
+    commitSha,
+  };
+}
+
+export function parseReviewSummary(markdown: string): ParsedReviewSummary {
+  const { topLevel, batches } = splitTopLevelAndBatches(markdown);
+  const topScope = parseScope(topLevel);
+  const batchScopes = batches.map((b) => parseScope(b));
+
+  const verdict = parseStrictVerdict(markdown);
+  const counts: SeverityCounts = {
+    P0: topScope.counts.P0,
+    P1: topScope.counts.P1,
+    P2: topScope.counts.P2,
+  };
+
+  for (const batchScope of batchScopes) {
+    counts.P0 += batchScope.counts.P0;
+    counts.P1 += batchScope.counts.P1;
+    counts.P2 += batchScope.counts.P2;
+  }
+
   return {
     verdict,
     p0Count: counts.P0,
     p1Count: counts.P1,
     p2Count: counts.P2,
   };
-}
-
-const HEX_SHA_RE = /^[0-9a-f]{7,40}$/i;
-
-function commitShaMatches(expected: string, actual: string): boolean {
-  const exp = expected.trim().toLowerCase();
-  const act = actual.trim().toLowerCase();
-  if (!HEX_SHA_RE.test(exp) || !HEX_SHA_RE.test(act)) return false;
-  return exp === act || act.startsWith(exp) || exp.startsWith(act);
 }
 
 export function evaluateUnanimousDoneGate(

@@ -67,8 +67,14 @@ export interface RunnerConfigSnapshot {
   contextFiles: string[];
   verifyCmd: string | null;
   maxTurns: LimitValue;
+  maxRepair: LimitValue;
+  maxRepairDurationSec: number;
+  reviewEnabled: boolean;
+  reviewModel: string;
   thinkModel: string;
   codeModel: string;
+  requestTimeoutSec: number;
+  redactionPolicyHash: string;
 }
 
 export interface RunnerState {
@@ -277,11 +283,93 @@ export function resolveCatchOutcome(shuttingDown: boolean): {
     : { status: "error", exitCode: RUNNER_EXIT_CODES.ERROR };
 }
 
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+
 function normalizeSnapshotPaths(paths?: readonly string[]): string[] {
   if (!paths || paths.length === 0) return [];
   return Array.from(
     new Set(paths.map((p) => p.trim().replace(/\\/g, "/").replace(/^\.\//, "")).filter(Boolean))
   ).sort();
+}
+
+function stableStringify(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => stableStringify(item)).join(",")}]`;
+  }
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => a.localeCompare(b));
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${stableStringify(v)}`).join(",")}}`;
+}
+
+export function computeRedactionPolicyHash(patterns?: readonly string[]): string {
+  const normalized = Array.from(
+    new Set((patterns ?? []).map((p) => String(p).trim()).filter(Boolean))
+  ).sort();
+  return createHash("sha256").update(JSON.stringify(normalized)).digest("hex");
+}
+
+function extractSettingsSnapshotFields(settings?: BrainSettings): {
+  maxRepairDurationSec: number;
+  reviewEnabled: boolean;
+  reviewModel: string;
+  requestTimeoutSec: number;
+  redactionPatterns: string[];
+} {
+  const s = settings as
+    | (BrainSettings & {
+        workflow?: { maxRepairDurationSec?: number; requestTimeoutSec?: number };
+        execution?: { maxRepairDurationSec?: number; requestTimeoutSec?: number };
+        timeouts?: { requestTimeoutSec?: number };
+        review?: { enabled?: boolean; reviewerModel?: string; model?: string };
+        security?: { redactionPatterns?: string[] };
+      })
+    | undefined;
+  const rawMaxRepairDuration =
+    s?.workflow?.maxRepairDurationSec ?? s?.execution?.maxRepairDurationSec ?? 600;
+  const maxRepairDurationSec =
+    typeof rawMaxRepairDuration === "number" && Number.isFinite(rawMaxRepairDuration)
+      ? Math.max(1, Math.floor(rawMaxRepairDuration))
+      : 600;
+  const rawRequestTimeout =
+    s?.execution?.requestTimeoutSec ??
+    s?.workflow?.requestTimeoutSec ??
+    s?.timeouts?.requestTimeoutSec ??
+    300;
+  const requestTimeoutSec =
+    typeof rawRequestTimeout === "number" && Number.isFinite(rawRequestTimeout)
+      ? Math.max(1, Math.floor(rawRequestTimeout))
+      : 300;
+  const reviewEnabled = Boolean(s?.review?.enabled ?? false);
+  const rawReviewModel = s?.review?.reviewerModel ?? s?.review?.model ?? "auto";
+  const reviewModel =
+    typeof rawReviewModel === "string" && rawReviewModel.trim() ? rawReviewModel.trim() : "auto";
+  const redactionPatterns = Array.isArray(s?.security?.redactionPatterns)
+    ? s.security.redactionPatterns.filter((p): p is string => typeof p === "string")
+    : [];
+  return {
+    maxRepairDurationSec,
+    reviewEnabled,
+    reviewModel,
+    requestTimeoutSec,
+    redactionPatterns,
+  };
+}
+
+function resolveCanonicalWorkspace(workspace: string): string {
+  const resolved = path.resolve(workspace);
+  let canonical = resolved;
+  try {
+    if (fs.existsSync(resolved)) {
+      canonical = fs.realpathSync(resolved);
+    }
+  } catch {
+    canonical = resolved;
+  }
+  return process.platform === "win32" ? canonical.toLowerCase() : canonical;
 }
 
 export function buildRunnerConfigSnapshot(params: {
@@ -291,13 +379,36 @@ export function buildRunnerConfigSnapshot(params: {
   contextFiles?: readonly string[];
   verifyCmd?: string | null;
   maxTurns: LimitValue;
+  maxRepair?: LimitValue;
+  maxRepairDurationSec?: number;
+  reviewEnabled?: boolean;
+  reviewModel?: string;
   thinkModel?: string;
   codeModel?: string;
+  requestTimeoutSec?: number;
+  redactionPatterns?: readonly string[];
+  redactionPolicyHash?: string;
+  settings?: BrainSettings;
 }): RunnerConfigSnapshot {
-  const canonicalWorkspace = path.resolve(params.workspace);
-  const normalizedWorkspace =
-    process.platform === "win32" ? canonicalWorkspace.toLowerCase() : canonicalWorkspace;
+  const defaults = extractSettingsSnapshotFields(params.settings);
+  const normalizedWorkspace = resolveCanonicalWorkspace(params.workspace);
   const taskHash = createHash("sha256").update((params.goal ?? "").trim()).digest("hex");
+  const maxRepair: LimitValue = params.maxRepair ?? 2;
+  const maxRepairDurationSec =
+    typeof params.maxRepairDurationSec === "number" && Number.isFinite(params.maxRepairDurationSec)
+      ? Math.max(1, Math.floor(params.maxRepairDurationSec))
+      : defaults.maxRepairDurationSec;
+  const requestTimeoutSec =
+    typeof params.requestTimeoutSec === "number" && Number.isFinite(params.requestTimeoutSec)
+      ? Math.max(1, Math.floor(params.requestTimeoutSec))
+      : defaults.requestTimeoutSec;
+  const reviewEnabled = params.reviewEnabled ?? defaults.reviewEnabled;
+  const reviewModel = (params.reviewModel ?? defaults.reviewModel).trim() || "auto";
+  const redactionPolicyHash =
+    typeof params.redactionPolicyHash === "string" && SHA256_HEX_RE.test(params.redactionPolicyHash.trim())
+      ? params.redactionPolicyHash.trim().toLowerCase()
+      : computeRedactionPolicyHash(params.redactionPatterns ?? defaults.redactionPatterns);
+
   return {
     workspace: normalizedWorkspace,
     taskHash,
@@ -305,23 +416,67 @@ export function buildRunnerConfigSnapshot(params: {
     contextFiles: normalizeSnapshotPaths(params.contextFiles),
     verifyCmd: params.verifyCmd?.trim() ? params.verifyCmd.trim() : null,
     maxTurns: params.maxTurns,
+    maxRepair,
+    maxRepairDurationSec,
+    reviewEnabled,
+    reviewModel,
     thinkModel: (params.thinkModel ?? "brain-think").trim() || "brain-think",
     codeModel: (params.codeModel ?? "brain-code").trim() || "brain-code",
+    requestTimeoutSec,
+    redactionPolicyHash,
   };
 }
 
 export function computeRunnerConfigHash(snapshot: RunnerConfigSnapshot): string {
-  const canonicalJson = JSON.stringify({
-    workspace: snapshot.workspace,
-    taskHash: snapshot.taskHash,
-    targetFiles: snapshot.targetFiles,
-    contextFiles: snapshot.contextFiles,
-    verifyCmd: snapshot.verifyCmd,
+  const canonical = {
+    codeModel: (snapshot.codeModel ?? "brain-code").trim() || "brain-code",
+    contextFiles: normalizeSnapshotPaths(snapshot.contextFiles),
+    maxRepair: snapshot.maxRepair,
+    maxRepairDurationSec: snapshot.maxRepairDurationSec,
     maxTurns: snapshot.maxTurns,
-    thinkModel: snapshot.thinkModel,
-    codeModel: snapshot.codeModel,
-  });
-  return createHash("sha256").update(canonicalJson).digest("hex");
+    redactionPolicyHash: (snapshot.redactionPolicyHash ?? "").trim().toLowerCase(),
+    requestTimeoutSec: snapshot.requestTimeoutSec,
+    reviewEnabled: Boolean(snapshot.reviewEnabled),
+    reviewModel: (snapshot.reviewModel ?? "auto").trim() || "auto",
+    targetFiles: normalizeSnapshotPaths(snapshot.targetFiles),
+    taskHash: snapshot.taskHash,
+    thinkModel: (snapshot.thinkModel ?? "brain-think").trim() || "brain-think",
+    verifyCmd: snapshot.verifyCmd?.trim() ? snapshot.verifyCmd.trim() : null,
+    workspace: snapshot.workspace,
+  };
+  return createHash("sha256").update(stableStringify(canonical)).digest("hex");
+}
+
+function isValidLimitValue(value: unknown): value is LimitValue {
+  return value === "unlimited" || (typeof value === "number" && Number.isFinite(value));
+}
+
+function isValidConfigSnapshotShape(value: unknown): value is RunnerConfigSnapshot {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const s = value as Partial<RunnerConfigSnapshot>;
+  return (
+    typeof s.workspace === "string" &&
+    s.workspace.length > 0 &&
+    typeof s.taskHash === "string" &&
+    SHA256_HEX_RE.test(s.taskHash) &&
+    Array.isArray(s.targetFiles) &&
+    s.targetFiles.every((item) => typeof item === "string") &&
+    Array.isArray(s.contextFiles) &&
+    s.contextFiles.every((item) => typeof item === "string") &&
+    (s.verifyCmd === null || typeof s.verifyCmd === "string") &&
+    isValidLimitValue(s.maxTurns) &&
+    isValidLimitValue(s.maxRepair) &&
+    typeof s.maxRepairDurationSec === "number" &&
+    Number.isFinite(s.maxRepairDurationSec) &&
+    typeof s.reviewEnabled === "boolean" &&
+    typeof s.reviewModel === "string" &&
+    typeof s.thinkModel === "string" &&
+    typeof s.codeModel === "string" &&
+    typeof s.requestTimeoutSec === "number" &&
+    Number.isFinite(s.requestTimeoutSec) &&
+    typeof s.redactionPolicyHash === "string" &&
+    SHA256_HEX_RE.test(s.redactionPolicyHash)
+  );
 }
 
 export function validateResumeConfigBinding(
@@ -332,29 +487,75 @@ export function validateResumeConfigBinding(
   if (!savedState) {
     return { ok: true, mismatches: [] };
   }
-  if (!savedState.configSnapshot || !savedState.configHash) {
+
+  const structuralIssues: string[] = [];
+  if (savedState.configSnapshot === undefined || savedState.configSnapshot === null) {
+    structuralIssues.push("missing_config_snapshot");
+  } else if (!isValidConfigSnapshotShape(savedState.configSnapshot)) {
+    structuralIssues.push("corrupt_config_snapshot");
+  }
+
+  if (
+    savedState.configHash === undefined ||
+    savedState.configHash === null ||
+    savedState.configHash === ""
+  ) {
+    structuralIssues.push("missing_config_hash");
+  } else if (
+    typeof savedState.configHash !== "string" ||
+    !SHA256_HEX_RE.test(savedState.configHash.trim())
+  ) {
+    structuralIssues.push("corrupt_config_hash");
+  }
+
+  if (structuralIssues.length > 0) {
     return {
       ok: Boolean(options?.forceResume),
-      mismatches: ["missing_config_snapshot"],
+      mismatches: structuralIssues,
     };
   }
+
+  const prev = savedState.configSnapshot as RunnerConfigSnapshot;
+  const savedHash = (savedState.configHash as string).trim().toLowerCase();
   const mismatches: string[] = [];
-  const prev = savedState.configSnapshot;
+
+  if (savedHash !== computeRunnerConfigHash(prev)) {
+    mismatches.push("corrupt_config_hash");
+  }
+
   if (prev.workspace !== currentSnapshot.workspace) mismatches.push("workspace");
   if (prev.taskHash !== currentSnapshot.taskHash) mismatches.push("taskHash");
-  if (JSON.stringify(prev.targetFiles) !== JSON.stringify(currentSnapshot.targetFiles)) {
+  if (
+    JSON.stringify(normalizeSnapshotPaths(prev.targetFiles)) !==
+    JSON.stringify(normalizeSnapshotPaths(currentSnapshot.targetFiles))
+  ) {
     mismatches.push("targetFiles");
   }
-  if (JSON.stringify(prev.contextFiles) !== JSON.stringify(currentSnapshot.contextFiles)) {
+  if (
+    JSON.stringify(normalizeSnapshotPaths(prev.contextFiles)) !==
+    JSON.stringify(normalizeSnapshotPaths(currentSnapshot.contextFiles))
+  ) {
     mismatches.push("contextFiles");
   }
   if (prev.verifyCmd !== currentSnapshot.verifyCmd) mismatches.push("verifyCmd");
   if (prev.maxTurns !== currentSnapshot.maxTurns) mismatches.push("maxTurns");
+  if (prev.maxRepair !== currentSnapshot.maxRepair) mismatches.push("maxRepair");
+  if (prev.maxRepairDurationSec !== currentSnapshot.maxRepairDurationSec) {
+    mismatches.push("maxRepairDurationSec");
+  }
+  if (prev.reviewEnabled !== currentSnapshot.reviewEnabled) mismatches.push("reviewEnabled");
+  if (prev.reviewModel !== currentSnapshot.reviewModel) mismatches.push("reviewModel");
   if (prev.thinkModel !== currentSnapshot.thinkModel) mismatches.push("thinkModel");
   if (prev.codeModel !== currentSnapshot.codeModel) mismatches.push("codeModel");
+  if (prev.requestTimeoutSec !== currentSnapshot.requestTimeoutSec) {
+    mismatches.push("requestTimeoutSec");
+  }
+  if (prev.redactionPolicyHash !== currentSnapshot.redactionPolicyHash) {
+    mismatches.push("redactionPolicyHash");
+  }
 
   const expectedHash = computeRunnerConfigHash(currentSnapshot);
-  if (mismatches.length === 0 && savedState.configHash !== expectedHash) {
+  if (mismatches.length === 0 && savedHash !== expectedHash) {
     mismatches.push("configHash");
   }
   return {
@@ -954,13 +1155,15 @@ export async function runHeadlessLoop(
     startTurn?: number;
     isCancelled?: () => boolean;
     priorState?: RunnerState | null;
+    statePath?: string;
+    settingsOverride?: BrainSettings;
   }
 ): Promise<number> {
   const logFn = hooks?.log ?? ((msg: string) => console.log(`[runner] ${msg}`));
   const persistFn = hooks?.persistState ?? (() => {});
-  const requireReview =
-    hooks?.requireReview ??
-    loadBrainSettings(path.resolve(import.meta.dir, "..")).review.enabled;
+  const brainSettings =
+    hooks?.settingsOverride ?? loadBrainSettings(path.resolve(import.meta.dir, ".."));
+  const requireReview = hooks?.requireReview ?? brainSettings.review.enabled;
 
   if (cfg.resume && hooks?.priorState) {
     const currentSnapshot = buildRunnerConfigSnapshot({
@@ -968,15 +1171,19 @@ export async function runHeadlessLoop(
       goal: cfg.goal,
       verifyCmd: cfg.verifyCmd,
       maxTurns: cfg.maxTurns,
+      maxRepair: cfg.maxRepair,
+      reviewEnabled: requireReview,
       thinkModel: cfg.thinkModel,
       codeModel: cfg.codeModel,
+      settings: brainSettings,
     });
+    const currentConfigHash = computeRunnerConfigHash(currentSnapshot);
     const binding = validateResumeConfigBinding(hooks.priorState, currentSnapshot, {
       forceResume: cfg.forceResume,
     });
     if (!binding.ok) {
       logFn(
-        `Resume config mismatch (${binding.mismatches.join(", ")}); pass --force-resume to override.`
+        `Resume config binding failed (${binding.mismatches.join(", ")}); pass --force-resume to override.`
       );
       return RUNNER_EXIT_CODES.ERROR;
     }
@@ -984,6 +1191,28 @@ export async function runHeadlessLoop(
       logFn(
         `Warning: --force-resume overriding config mismatches (${binding.mismatches.join(", ")}).`
       );
+      const updatedState: RunnerState = {
+        ...hooks.priorState,
+        verifyCmd: cfg.verifyCmd,
+        maxTurns: cfg.maxTurns,
+        configSnapshot: currentSnapshot,
+        configHash: currentConfigHash,
+        updatedAt: new Date().toISOString(),
+      };
+      const targetStatePath =
+        hooks.statePath ??
+        (fs.existsSync(path.join(cfg.workspace, ".orchestrator", "runner-state.json"))
+          ? path.join(cfg.workspace, ".orchestrator", "runner-state.json")
+          : null);
+      if (targetStatePath) {
+        saveRunnerStateAtomic(targetStatePath, updatedState);
+      }
+      persistFn({
+        verifyCmd: cfg.verifyCmd,
+        maxTurns: cfg.maxTurns,
+        configSnapshot: currentSnapshot,
+        configHash: currentConfigHash,
+      });
     }
   }
 
@@ -1245,28 +1474,33 @@ async function main() {
   const logPath = path.join(orchDir, "history", "runner.log");
   const runId = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
+  const brainSettings = loadBrainSettings(path.resolve(import.meta.dir, ".."));
   const currentSnapshot = buildRunnerConfigSnapshot({
     workspace: cfg.workspace,
     goal: cfg.goal,
     verifyCmd: cfg.verifyCmd,
     maxTurns: cfg.maxTurns,
+    maxRepair: cfg.maxRepair,
     thinkModel: cfg.thinkModel,
     codeModel: cfg.codeModel,
+    settings: brainSettings,
   });
   const currentConfigHash = computeRunnerConfigHash(currentSnapshot);
 
   let startTurn = 1;
   let priorStartedAt = new Date().toISOString();
   let priorState: RunnerState | null = null;
+  let resumeMismatches: string[] = [];
   if (cfg.resume) {
     try {
       priorState = loadRunnerState(statePath, cfg.workspace);
       const binding = validateResumeConfigBinding(priorState, currentSnapshot, {
         forceResume: cfg.forceResume,
       });
+      resumeMismatches = binding.mismatches;
       if (!binding.ok) {
         console.error(
-          `[brain-runner] Cannot resume: config mismatch (${binding.mismatches.join(", ")}). Pass --force-resume to override.`
+          `[brain-runner] Cannot resume: config binding failed (${binding.mismatches.join(", ")}). Pass --force-resume to override.`
         );
         process.exitCode = RUNNER_EXIT_CODES.ERROR;
         return;
@@ -1318,6 +1552,10 @@ async function main() {
     saveRunnerStateAtomic(statePath, state);
   };
 
+  if (cfg.resume && cfg.forceResume && priorState && resumeMismatches.length > 0) {
+    saveRunnerStateAtomic(statePath, state);
+  }
+
   const log = (msg: string) => {
     const line = `[${new Date().toISOString()}] ${redactSecrets(msg)}`;
     console.log(line);
@@ -1361,7 +1599,6 @@ async function main() {
       name: "check_brain_status",
       arguments: pickArgs(schemaMap.get("check_brain_status"), { workspaceRoot: cfg.workspace, workspace: cfg.workspace }),
     });
-    const brainSettings = loadBrainSettings(path.resolve(import.meta.dir, ".."));
     const readiness = validateBrainStatusReadiness(statusRes, {
       thinkModel: cfg.thinkModel,
       codeModel: cfg.codeModel,
@@ -1382,6 +1619,8 @@ async function main() {
       startTurn,
       isCancelled: () => shuttingDown,
       priorState,
+      statePath,
+      settingsOverride: brainSettings,
     });
     process.exitCode = exitCode;
   } catch (err) {

@@ -20,6 +20,7 @@ import {
   normalizeGitHubCommitUrl,
   parseReviewMetadata,
   parseReviewSummary,
+  parseStrictVerdict,
 } from "../lib/git-review.ts";
 import { DEFAULT_BRAIN_SETTINGS, normalizeBrainSettings, saveBrainSettings } from "../lib/settings.ts";
 
@@ -825,5 +826,292 @@ describe("Phase 43: review.reviewerModel resolution & headless ensureHeadReviewB
     const lockBatch = smallLock.batches.find((b) => b.files.includes("bun.lock"));
     expect(lockBatch).toBeDefined();
     expect(lockBatch!.diff.length).toBeLessThanOrEqual(260);
+  });
+});
+
+describe("Phase 56: structured JSON review verdicts, fail-closed validation, and multi-batch aggregation", () => {
+  const sha = "a238e1cee5c0650aea5d2f917615a14d3c894a11";
+
+  test("parses valid standalone and top-level structured JSON verdicts (DONE/APPROVE, CONTINUE, NEED_HUMAN) with metadata and counts", () => {
+    const doneJson = JSON.stringify({
+      verdict: "DONE",
+      commitSha: sha,
+      reviewComplete: true,
+      reviewedFiles: "3/3",
+      truncated: false,
+      p0Count: 0,
+      p1Count: 0,
+      p2Count: 1,
+    });
+    expect(parseReviewSummary(doneJson)).toEqual({
+      verdict: "APPROVE",
+      p0Count: 0,
+      p1Count: 0,
+      p2Count: 1,
+    });
+    const doneMeta = parseReviewMetadata(doneJson);
+    expect(doneMeta).toEqual({
+      reviewComplete: true,
+      reviewedFileCount: 3,
+      totalFileCount: 3,
+      truncated: false,
+      commitSha: sha,
+    });
+    expect(
+      evaluateUnanimousDoneGate(
+        "DONE",
+        { ...parseReviewSummary(doneJson), ...doneMeta },
+        { expectedCommitSha: sha, workingTreeClean: true, requireReview: true }
+      )
+    ).toEqual({ effectiveStatus: "DONE", doneBlockedByReview: false, reason: null });
+
+    const continueJson = [
+      "# Independent Commit Review",
+      "## Verdict",
+      "```json",
+      JSON.stringify({
+        verdict: "CONTINUE",
+        commitSha: sha,
+        reviewComplete: true,
+        reviewedFiles: ["a.ts", "b.ts"],
+        totalFiles: 2,
+        findings: [
+          { severity: "P1", file: "a.ts", message: "Missing bounds check" },
+          { severity: "P2", file: "b.ts", message: "Rename helper" },
+        ],
+      }),
+      "```",
+    ].join("\n");
+    const continueSummary = parseReviewSummary(continueJson);
+    expect(continueSummary).toEqual({
+      verdict: "CONTINUE",
+      p0Count: 0,
+      p1Count: 1,
+      p2Count: 1,
+    });
+    const continueMeta = parseReviewMetadata(continueJson);
+    expect(continueMeta.reviewedFileCount).toBe(2);
+    expect(continueMeta.totalFileCount).toBe(2);
+    expect(continueMeta.reviewComplete).toBe(true);
+    expect(
+      evaluateUnanimousDoneGate(
+        "DONE",
+        { ...continueSummary, ...continueMeta },
+        { expectedCommitSha: sha, workingTreeClean: true, requireReview: true }
+      ).doneBlockedByReview
+    ).toBe(true);
+
+    const needHumanJson = JSON.stringify({
+      verdict: "NEED_HUMAN",
+      commitSha: sha,
+      reviewComplete: true,
+      reviewedFiles: 2,
+      totalFiles: 2,
+      findings: {
+        P0: ["Ambiguous auth policy"],
+        P1: ["None"],
+        P2: [],
+      },
+    });
+    const needHumanSummary = parseReviewSummary(needHumanJson);
+    expect(needHumanSummary).toEqual({
+      verdict: "NEED_HUMAN",
+      p0Count: 1,
+      p1Count: 0,
+      p2Count: 0,
+    });
+    expect(
+      evaluateUnanimousDoneGate(
+        "DONE",
+        { ...needHumanSummary, ...parseReviewMetadata(needHumanJson) },
+        { expectedCommitSha: sha, workingTreeClean: true, requireReview: true }
+      ).doneBlockedByReview
+    ).toBe(true);
+  });
+
+  test("fails closed on malformed JSON, unknown/negated JSON verdicts, and conflicting JSON-vs-prose verdicts", () => {
+    const malformedStandalone = '{"verdict": "APPROVE", "reviewComplete": true';
+    expect(parseStrictVerdict(malformedStandalone)).toBe("UNKNOWN");
+    expect(parseReviewMetadata(malformedStandalone).reviewComplete).toBe(false);
+
+    const malformedInVerdictBlock = [
+      `Commit: ${sha}`,
+      "ReviewComplete: true",
+      "ReviewedFiles: 2/2",
+      "## Verdict",
+      "APPROVE",
+      "```json",
+      '{"verdict": "APPROVE",',
+      "```",
+    ].join("\n");
+    expect(parseStrictVerdict(malformedInVerdictBlock)).toBe("UNKNOWN");
+    expect(parseReviewMetadata(malformedInVerdictBlock).reviewComplete).toBe(false);
+
+    const unknownVerdictJson = JSON.stringify({ verdict: "LGTM", reviewComplete: true, reviewedFiles: "1/1" });
+    expect(parseStrictVerdict(unknownVerdictJson)).toBe("UNKNOWN");
+    expect(parseReviewMetadata(unknownVerdictJson).reviewComplete).toBe(false);
+
+    const negatedVerdictJson = JSON.stringify({ verdict: "NOT APPROVED", reviewComplete: true, reviewedFiles: "1/1" });
+    expect(parseStrictVerdict(negatedVerdictJson)).toBe("UNKNOWN");
+    expect(parseReviewMetadata(negatedVerdictJson).reviewComplete).toBe(false);
+
+    const conflictingProseAndJson = [
+      `Commit: ${sha}`,
+      "ReviewComplete: true",
+      "ReviewedFiles: 2/2",
+      "## Verdict",
+      "APPROVE",
+      "```json",
+      JSON.stringify({ verdict: "CHANGES_RECOMMENDED", p1Count: 1 }),
+      "```",
+    ].join("\n");
+    const conflictSummary = parseReviewSummary(conflictingProseAndJson);
+    expect(conflictSummary.verdict).toBe("UNKNOWN");
+    expect(conflictSummary.p1Count).toBe(1);
+    expect(
+      evaluateUnanimousDoneGate(
+        "DONE",
+        { ...conflictSummary, ...parseReviewMetadata(conflictingProseAndJson) },
+        { expectedCommitSha: sha, workingTreeClean: true, requireReview: true }
+      ).doneBlockedByReview
+    ).toBe(true);
+  });
+
+  test("fenced example JSON inside review commentary or findings does not override the real top-level verdict", () => {
+    const changesWithExampleApprove = [
+      "# Independent Commit Review",
+      `Commit: ${sha}`,
+      "ReviewComplete: true",
+      "ReviewedFiles: 2/2",
+      "Truncated: false",
+      "## Verdict",
+      "CHANGES_RECOMMENDED",
+      "## Findings",
+      "- [P1] Parser must ignore illustrative example payloads:",
+      "```json",
+      JSON.stringify({ verdict: "APPROVE", reviewComplete: true, reviewedFiles: "2/2", p0Count: 0, p1Count: 0 }),
+      "```",
+      "## Commentary",
+      "```json",
+      JSON.stringify({ verdict: "DONE" }),
+      "```",
+    ].join("\n");
+    expect(parseReviewSummary(changesWithExampleApprove)).toEqual({
+      verdict: "CHANGES_RECOMMENDED",
+      p0Count: 0,
+      p1Count: 1,
+      p2Count: 0,
+    });
+
+    const approveWithExampleFailure = [
+      "# Independent Commit Review",
+      `Commit: ${sha}`,
+      "ReviewComplete: true",
+      "ReviewedFiles: 2/2",
+      "Truncated: false",
+      "## Verdict",
+      "APPROVE",
+      "## Notes",
+      "Example rejected payload from test fixture:",
+      "```json",
+      JSON.stringify({ verdict: "CHANGES_RECOMMENDED", p0Count: 3, reviewComplete: false }),
+      "```",
+    ].join("\n");
+    expect(parseReviewSummary(approveWithExampleFailure)).toEqual({
+      verdict: "APPROVE",
+      p0Count: 0,
+      p1Count: 0,
+      p2Count: 0,
+    });
+    expect(parseReviewMetadata(approveWithExampleFailure).reviewComplete).toBe(true);
+  });
+
+  test("multi-batch review aggregation prevents one batch's DONE/APPROVE from masking another batch's CONTINUE, NEED_HUMAN, or P1", () => {
+    const batchContinueMaskedByTopApprove = [
+      "# Independent Commit Review",
+      `Commit: ${sha}`,
+      "ReviewComplete: true",
+      "ReviewedFiles: 2/2",
+      "Truncated: false",
+      "Verdict: APPROVE",
+      "",
+      "### Batch 1/2 (a.ts)",
+      "```json",
+      JSON.stringify({ verdict: "DONE", p0Count: 0, p1Count: 0 }),
+      "```",
+      "",
+      "### Batch 2/2 (b.ts)",
+      "```json",
+      JSON.stringify({ verdict: "CONTINUE", findings: [{ severity: "P1", message: "Race in lock reclaim" }] }),
+      "```",
+    ].join("\n");
+    const maskedSummary = parseReviewSummary(batchContinueMaskedByTopApprove);
+    expect(maskedSummary.verdict).toBe("CONTINUE");
+    expect(maskedSummary.p1Count).toBe(1);
+    expect(
+      evaluateUnanimousDoneGate(
+        "DONE",
+        { ...maskedSummary, ...parseReviewMetadata(batchContinueMaskedByTopApprove) },
+        { expectedCommitSha: sha, workingTreeClean: true, requireReview: true }
+      ).doneBlockedByReview
+    ).toBe(true);
+
+    const batchApprovePlusP1 = [
+      "# Independent Commit Review",
+      `Commit: ${sha}`,
+      "ReviewComplete: true",
+      "ReviewedFiles: 2/2",
+      "Truncated: false",
+      "",
+      "### Batch 1/2 (a.ts)",
+      "## Verdict",
+      "APPROVE",
+      "",
+      "### Batch 2/2 (b.ts)",
+      "## Verdict",
+      "APPROVE_WITH_NOTES",
+      "## Findings",
+      "### [P1]",
+      "- Unhandled rejection in stream reader",
+    ].join("\n");
+    const batchP1Summary = parseReviewSummary(batchApprovePlusP1);
+    expect(batchP1Summary.verdict).toBe("APPROVE_WITH_NOTES");
+    expect(batchP1Summary.p1Count).toBe(1);
+    expect(
+      evaluateUnanimousDoneGate(
+        "DONE",
+        { ...batchP1Summary, ...parseReviewMetadata(batchApprovePlusP1) },
+        { expectedCommitSha: sha, workingTreeClean: true, requireReview: true }
+      ).doneBlockedByReview
+    ).toBe(true);
+
+    const batchNeedHuman = [
+      "### Batch 1/2 (a.ts)",
+      "```json",
+      JSON.stringify({ verdict: "APPROVE" }),
+      "```",
+      "### Batch 2/2 (b.ts)",
+      "```json",
+      JSON.stringify({ verdict: "NEED_HUMAN" }),
+      "```",
+    ].join("\n");
+    expect(parseStrictVerdict(batchNeedHuman)).toBe("NEED_HUMAN");
+
+    const batchMalformedJson = [
+      `Commit: ${sha}`,
+      "ReviewComplete: true",
+      "ReviewedFiles: 2/2",
+      "Verdict: APPROVE",
+      "### Batch 1/2 (a.ts)",
+      "```json",
+      JSON.stringify({ verdict: "APPROVE" }),
+      "```",
+      "### Batch 2/2 (b.ts)",
+      "```json",
+      '{"verdict": "APPROVE",',
+      "```",
+    ].join("\n");
+    expect(parseStrictVerdict(batchMalformedJson)).toBe("UNKNOWN");
+    expect(parseReviewMetadata(batchMalformedJson).reviewComplete).toBe(false);
   });
 });
