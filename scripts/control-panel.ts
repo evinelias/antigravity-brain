@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { renderControlPanelHtml } from "./control-panel-ui.ts";
-import { findChromePath, nodeBin, resolveProviderBinary, stopPid } from "./lib/platform.ts";
+import { findChromePath, nodeBin, openUrl, resolveProviderBinary, stopPid } from "./lib/platform.ts";
 import {
   loadBrainSettings,
   resolveComboTargets,
@@ -520,8 +520,41 @@ async function syncBrainCombo(): Promise<{ ok: boolean; models: string[]; messag
     upsertCombo("brain-code", codeModels.length > 0 ? codeModels : targets),
   ]);
 
+  let reviewSynced = false;
+  try {
+    const pRes = await fetch(`http://127.0.0.1:${OMNIROUTE_PORT}/api/providers`, {
+      headers: { cookie },
+      signal: AbortSignal.timeout(4000),
+    });
+    if (pRes.ok) {
+      const pJson = (await pRes.json()) as {
+        connections?: Array<{ provider?: string; name?: string; isActive?: boolean }>;
+      };
+      const codexConn = (pJson.connections || []).find(
+        (c) => c.isActive !== false && typeof c.provider === "string" && /^(?:codex|chatgpt)/i.test(c.provider)
+      );
+      if (codexConn?.provider) {
+        let reviewTarget = `${codexConn.provider}/gpt-5.3-codex`;
+        try {
+          const mRes = await fetch(
+            `http://127.0.0.1:${OMNIROUTE_PORT}/api/providers/${encodeURIComponent(codexConn.provider)}/models`,
+            { headers: { cookie }, signal: AbortSignal.timeout(3000) }
+          );
+          if (mRes.ok) {
+            const mJson = (await mRes.json()) as { models?: Array<{ id?: string }> };
+            const ids = (mJson.models || []).map((m) => m.id || "").filter(Boolean);
+            const picked = pickBestModel(ids, ["gpt-5.6-sol", "gpt-6-astra", "gpt-5.4", "gpt-5.3-codex", "gpt-5.1-codex"]);
+            if (picked) reviewTarget = `${codexConn.provider}/${picked}`;
+          }
+        } catch { /* use default codex model */ }
+        const revSave = await upsertCombo(settings.review.model || "brain-review", [reviewTarget]);
+        reviewSynced = revSave.ok;
+      }
+    }
+  } catch { /* optional review combo sync */ }
+
   lastComboModels = targets;
-  lastSyncMessage = `Synced brain-combo, brain-think, and brain-code (${settings.providerMode}, ${targets.length} target(s)).`;
+  lastSyncMessage = `Synced brain-combo, brain-think, and brain-code${reviewSynced ? " + brain-review" : ""} (${settings.providerMode}, ${targets.length} target(s)).`;
   return { ok: true, models: targets, message: lastSyncMessage };
 }
 
@@ -740,10 +773,16 @@ async function buildStatusPayload(): Promise<Record<string, unknown>> {
         fetch(`http://127.0.0.1:${OMNIROUTE_PORT}/api/providers`, { headers: { cookie }, signal: AbortSignal.timeout(2500) }),
       ]);
       const provMap = new Map<string, string>();
+      let chatgptConnected = false;
+      let chatgptConnectionName = "";
       if (pRes.status === "fulfilled" && pRes.value.ok) {
-        const pJson = (await pRes.value.json()) as { connections?: Array<{ id?: string; provider?: string; name?: string }> };
+        const pJson = (await pRes.value.json()) as { connections?: Array<{ id?: string; provider?: string; name?: string; isActive?: boolean }> };
         for (const c of pJson.connections || []) {
           if (c.provider && c.name) provMap.set(c.provider, c.name);
+          if (c.isActive !== false && typeof c.provider === "string" && /^(?:codex|chatgpt)/i.test(c.provider)) {
+            chatgptConnected = true;
+            chatgptConnectionName = c.name || c.provider;
+          }
         }
       }
       const mapComboModels = (models?: Array<{ model?: string; providerId?: string }>): string[] =>
@@ -778,6 +817,8 @@ async function buildStatusPayload(): Promise<Record<string, unknown>> {
         brainThinkChain: thinkChain,
         brainCodeChain: codeChain,
         comboNames,
+        chatgptConnected,
+        chatgptConnectionName,
         totalRequests: hJson.totalRequests ?? 0,
         activeRequests: hJson.activeRequests ?? 0,
         pending: hJson.pending ?? 0,
@@ -819,11 +860,19 @@ async function buildStatusPayload(): Promise<Record<string, unknown>> {
     rawOmni && typeof rawOmni === "object" && Array.isArray((rawOmni as { comboNames?: string[] }).comboNames)
       ? ((rawOmni as { comboNames: string[] }).comboNames)
       : [];
+  const chatgptConnected = Boolean(
+    rawOmni && typeof rawOmni === "object" && (rawOmni as { chatgptConnected?: boolean }).chatgptConnected
+  );
+  const chatgptConnectionName =
+    rawOmni && typeof rawOmni === "object" && typeof (rawOmni as { chatgptConnectionName?: string }).chatgptConnectionName === "string"
+      ? ((rawOmni as { chatgptConnectionName: string }).chatgptConnectionName)
+      : "";
+  const reviewComboReady = omniOnline && comboNames.includes(settings.review.model);
   const brainReview = !settings.review.enabled
-    ? { enabled: false, model: settings.review.model, routingState: "DISABLED" as const }
-    : omniOnline && comboNames.includes(settings.review.model)
-      ? { enabled: true, model: settings.review.model, routingState: "READY" as const }
-      : { enabled: true, model: settings.review.model, routingState: "UNAVAILABLE" as const };
+    ? { enabled: false, connected: chatgptConnected, connectionName: chatgptConnectionName, comboReady: reviewComboReady, model: settings.review.model, routingState: "DISABLED" as const }
+    : reviewComboReady
+      ? { enabled: true, connected: chatgptConnected, connectionName: chatgptConnectionName, comboReady: true, model: settings.review.model, routingState: "READY" as const }
+      : { enabled: true, connected: chatgptConnected, connectionName: chatgptConnectionName, comboReady: false, model: settings.review.model, routingState: "UNAVAILABLE" as const };
 
   return {
     omniroute: { online: omniOnline, port: OMNIROUTE_PORT },
@@ -915,6 +964,34 @@ if (import.meta.main) {
 
     if (req.method === "GET" && url.pathname === "/api/secrets/gemini-admin-token") {
       return Response.json({ value: getGeminiWebConfig().admin_token || "" });
+    }
+
+    if (req.method === "POST" && url.pathname === "/api/login/chatgpt/open") {
+      try {
+        const cookie = await loginOmniroute();
+        if (!cookie) {
+          return Response.json({ ok: false, error: "OmniRoute is offline or authentication failed." }, { status: 503 });
+        }
+        const authRes = await fetch(
+          `http://127.0.0.1:${OMNIROUTE_PORT}/api/oauth/codex/authorize?redirect_uri=${encodeURIComponent(`http://127.0.0.1:${OMNIROUTE_PORT}/callback`)}`,
+          { headers: { cookie }, signal: AbortSignal.timeout(5000) }
+        );
+        if (!authRes.ok) {
+          return Response.json({ ok: false, error: `OmniRoute OAuth authorize failed (HTTP ${authRes.status})` }, { status: 502 });
+        }
+        const authData = (await authRes.json()) as { authUrl?: string };
+        if (!authData.authUrl) {
+          return Response.json({ ok: false, error: "OmniRoute did not return an authUrl." }, { status: 502 });
+        }
+        openUrl(authData.authUrl);
+        return Response.json({
+          ok: true,
+          authUrl: authData.authUrl,
+          message: "Opened ChatGPT OAuth in your browser. Complete sign-in, then click Sync brain-combo.",
+        });
+      } catch (err) {
+        return Response.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, { status: 500 });
+      }
     }
 
     if (req.method === "POST" && url.pathname === "/api/login/gemini-web/open") {

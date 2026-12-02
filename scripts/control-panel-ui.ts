@@ -359,7 +359,7 @@ export function renderControlPanelHtml(): string {
     </div>
   </section>
 
-  <section class="stepper-track" aria-label="Setup Progress" style="grid-template-columns: 1fr auto 1fr;">
+  <section class="stepper-track" aria-label="Setup Progress">
     <article id="stepCard1" class="step glass step-pending">
       <div class="step-head">
         <div class="step-title"><span id="stepNum1" class="step-num">1</span> Gemini Web</div>
@@ -373,9 +373,26 @@ export function renderControlPanelHtml(): string {
 
     <div id="conn12" class="step-conn" aria-hidden="true">&#8594;</div>
 
+    <article id="stepCardRev" class="step glass step-pending">
+      <div class="step-head">
+        <div class="step-title"><span id="stepNumRev" class="step-num">2</span> ChatGPT Reviewer</div>
+        <span id="stepRevPill" class="pill">Optional</span>
+      </div>
+      <p>Optional unbiased post-commit critic via OmniRoute (<code>brain-review</code>).</p>
+      <div class="chips">
+        <span id="chipRevAuth" class="chip">ChatGPT: Not Connected</span>
+        <span id="chipRevCombo" class="chip">brain-review: Disabled</span>
+      </div>
+      <div class="btn-row" style="margin-top:8px">
+        <button type="button" onclick="postAction('/api/login/chatgpt/open', 'Connect ChatGPT', 'revMsg')">Connect ChatGPT</button>
+      </div>
+    </article>
+
+    <div id="conn23" class="step-conn" aria-hidden="true">&#8594;</div>
+
     <article id="stepCard2" class="step glass step-pending">
       <div class="step-head">
-        <div class="step-title"><span id="stepNum2" class="step-num">2</span> Orchestrator Ready</div>
+        <div class="step-title"><span id="stepNum2" class="step-num">3</span> Orchestrator Ready</div>
         <span id="step2Pill" class="pill">Pending</span>
       </div>
       <p>OmniRoute routing chains and <code>mcp-bridge.json</code> auto-sync.</p>
@@ -470,6 +487,25 @@ export function renderControlPanelHtml(): string {
             <div class="metric" style="grid-column:span 2"><label>Active Routing Chain</label><div id="omChain">--</div></div>
           </div>
           <div id="brainOutput" class="box">Click "Test Brain Now" to run a live completion check.</div>
+        </article>
+
+        <article id="revCard" class="card">
+          <div class="card-head">
+            <div>
+              <h3>3. ChatGPT Reviewer (Optional)</h3>
+              <small>127.0.0.1:20128 · Codex / ChatGPT OAuth</small>
+            </div>
+            <span id="revPill" class="pill">--</span>
+          </div>
+          <div class="metrics">
+            <div class="metric"><label>OAuth Status</label><div id="revAuth">--</div></div>
+            <div class="metric"><label>Review Combo</label><div id="revModel">--</div></div>
+          </div>
+          <div class="btn-row">
+            <button class="btn-primary" onclick="postAction('/api/login/chatgpt/open', 'Connect ChatGPT', 'revMsg')">1. Connect ChatGPT (OAuth)</button>
+            <button onclick="postAction('/api/sync-combo', 'Sync brain-review', 'revMsg')">2. Sync brain-review</button>
+          </div>
+          <div id="revMsg" class="box">Optional: Connect ChatGPT to enable unbiased post-commit review_commit.</div>
         </article>
       </div>
     </div>
@@ -952,20 +988,35 @@ export function renderControlPanelHtml(): string {
     updateHero(gwAuth, gwPending, step2Done);
 
     var s1State = step1Done ? 'done' : 'active';
+    var rev = d.brainReview || {};
+    var revConn = Boolean(rev.connected);
+    var revEnabled = Boolean(rev.enabled);
+    var revReady = rev.routingState === 'READY';
+    var sRevState = (revConn && (!revEnabled || revReady)) ? 'done' : (revConn ? 'active' : 'pending');
     var s2State = step2Done ? 'done' : (step1Done ? 'active' : 'pending');
 
     setStepVisual('stepCard1', 'stepNum1', 1, s1State);
-    setStepVisual('stepCard2', 'stepNum2', 2, s2State);
+    setStepVisual('stepCardRev', 'stepNumRev', 2, sRevState);
+    setStepVisual('stepCard2', 'stepNum2', 3, s2State);
 
     setPill('step1Pill', s1State === 'done' ? 'ok' : 'info', s1State === 'done' ? 'Completed' : (gwPending ? 'Save Session' : 'Current Step'));
+    setPill('stepRevPill', revReady ? 'ok' : (revConn ? 'info' : 'muted'), revReady ? 'Ready' : (revConn ? 'Connected' : 'Optional'));
     setPill('step2Pill', s2State === 'done' ? 'ok' : (s2State === 'active' ? 'info' : ''), s2State === 'done' ? 'Completed' : (s2State === 'active' ? 'Current Step' : 'Pending'));
 
     var c12 = el('conn12');
     if (c12) c12.className = 'step-conn' + (step1Done ? ' conn-done' : '');
+    var c23 = el('conn23');
+    if (c23) c23.className = 'step-conn' + (step1Done ? ' conn-done' : '');
 
     setChip('chipGwAuth', gwAuth, 'Gemini Web: ' + (gwAuth ? 'Connected' : (gwPending ? 'Awaiting Save' : 'Login Required')));
+    setChip('chipRevAuth', revConn, 'ChatGPT: ' + (revConn ? ('Connected' + (rev.connectionName ? ' (' + rev.connectionName + ')' : '')) : 'Not Connected'));
+    setChip('chipRevCombo', !revEnabled || revReady, 'brain-review: ' + (!revEnabled ? 'Disabled' : (revReady ? 'Ready' : 'Sync Needed')));
     setChip('chipCombo', comboOk, 'brain-combo: ' + (comboOk ? 'Ready' : 'Not Synced'));
     setChip('chipMcp', mcpOk, 'mcp-bridge.json: ' + (mcpOk ? 'Synced' : 'Missing'));
+
+    setPill('revPill', revReady ? 'ok' : (revConn ? 'warn' : 'muted'), revReady ? 'Ready' : (revConn ? 'Connected' : 'Optional'));
+    if (el('revAuth')) el('revAuth').textContent = revConn ? 'Connected' : 'Not Connected';
+    if (el('revModel')) el('revModel').textContent = (rev.model || 'brain-review') + (revEnabled ? '' : ' (off)');
 
     setChip('chipOm', omUp, 'OmniRoute :20128 ' + (omUp ? 'OK' : 'DOWN'));
     setChip('chipGw', gwUp, 'Gemini Web :8083 ' + (gwUp ? 'OK' : 'DOWN'));
