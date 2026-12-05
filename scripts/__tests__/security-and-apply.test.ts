@@ -46,8 +46,18 @@ describe("Phase 26: workspace allowlist & path containment", () => {
     expect(resolveApprovedWorkspaceRoot(sub, { defaultRoot: startup, envAllowed: "", settingsAllowed: [] })).toBe(
       fs.realpathSync(sub)
     );
+    // Empty allowlist (default) allows any valid non-root directory globally
+    expect(resolveApprovedWorkspaceRoot(forbidden, { defaultRoot: startup, envAllowed: "", settingsAllowed: [] })).toBe(
+      fs.realpathSync(forbidden)
+    );
+
+    // Explicit allowlist restricts to startup + configured entries
     expect(() =>
-      resolveApprovedWorkspaceRoot(forbidden, { defaultRoot: startup, envAllowed: "", settingsAllowed: [] })
+      resolveApprovedWorkspaceRoot(forbidden, {
+        defaultRoot: startup,
+        envAllowed: "",
+        settingsAllowed: [extraAllowed],
+      })
     ).toThrow(/allowlist/i);
 
     expect(
@@ -66,11 +76,15 @@ describe("Phase 26: workspace allowlist & path containment", () => {
       })
     ).toBe(fs.realpathSync(extraAllowed));
 
-    // Symlink inside startup pointing to forbidden directory must be rejected
+    // Symlink inside startup pointing to forbidden directory must be rejected when allowlist is active
     const linked = path.join(startup, "linked-forbidden");
     fs.symlinkSync(forbidden, linked, process.platform === "win32" ? "junction" : "dir");
     expect(() =>
-      resolveApprovedWorkspaceRoot(linked, { defaultRoot: startup, envAllowed: "", settingsAllowed: [] })
+      resolveApprovedWorkspaceRoot(linked, {
+        defaultRoot: startup,
+        envAllowed: "",
+        settingsAllowed: [extraAllowed],
+      })
     ).toThrow(/allowlist/i);
   });
 

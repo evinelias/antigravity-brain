@@ -288,6 +288,13 @@ export function resolveApprovedWorkspaceRoot(
     throw new Error(`Workspace root is not a directory: ${canonicalCandidate}`);
   }
 
+  if (envEntries.length === 0 && settingsEntries.length === 0) {
+    if (path.parse(canonicalCandidate).root === canonicalCandidate) {
+      throw new Error(`Workspace root cannot be a filesystem root: ${canonicalCandidate}`);
+    }
+    return canonicalCandidate;
+  }
+
   const isAllowed = approvedRoots.some((root) => {
     if (canonicalCandidate === root) return true;
     const rel = path.relative(root, canonicalCandidate);
